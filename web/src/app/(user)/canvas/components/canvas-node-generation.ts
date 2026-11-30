@@ -36,11 +36,13 @@ export type NodeGenerationInput = {
 export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string): NodeGenerationContext {
     const inputs = buildNodeGenerationInputs(nodeId, nodes, connections);
     const sourceNode = nodes.find((node) => node.id === nodeId);
+    const useConnectedImages = sourceNode?.type === CanvasNodeType.Config && (sourceNode.metadata?.generationMode ?? "image") === "image";
+    const videoOptionsNode = useConnectedImages ? undefined : sourceNode;
     if (sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
-        return buildComposerGenerationContext(inputs, prompt, sourceNode);
+        return buildComposerGenerationContext(inputs, prompt, videoOptionsNode, useConnectedImages);
     }
 
-    const advanced = buildCanvasVideoAdvancedContext(sourceNode, inputs);
+    const advanced = buildCanvasVideoAdvancedContext(videoOptionsNode, inputs);
     const upstreamText = sourceNode?.metadata?.excludeUpstreamText? "": inputs
             .filter((input) => !advanced.textNodeIds.has(input.nodeId))
             .map((input) => input.text)
@@ -49,7 +51,7 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
     const referenceImages = inputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = inputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = inputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
-    const frameReferences = readFrameReferences(sourceNode, inputs);
+    const frameReferences = readFrameReferences(videoOptionsNode, inputs);
     const frameNodeIds = new Set([frameReferences.firstFrame?.id, frameReferences.lastFrame?.id].filter((id): id is string => Boolean(id)));
     const effectiveReferenceImages = referenceImages.filter((image) => !frameNodeIds.has(image.id));
 
@@ -69,11 +71,12 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
     };
 }
 
-function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: string, sourceNode?: CanvasNodeData): NodeGenerationContext {
-    const advanced = buildCanvasVideoAdvancedContext(sourceNode, inputs);
+function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: string, videoOptionsNode: CanvasNodeData | undefined, useConnectedImages: boolean): NodeGenerationContext {
+    const advanced = buildCanvasVideoAdvancedContext(videoOptionsNode, inputs);
     const inputByNodeId = new Map(inputs.map((input) => [input.nodeId, input]));
+    const connectedImages = useConnectedImages ? inputs.flatMap(({ image }) => image ? [image] : []) : [];
     const selectedInputs: NodeGenerationInput[] = [];
-    const labelByNodeId = new Map<string, string>();
+    const labelByNodeId = new Map<string, string>(connectedImages.map((image, index) => [image.id, imageReferenceLabel(index)]));
     const textBlocks: string[] = [];
     const counts = { image: 0, video: 0, audio: 0, text: 0 };
     let hasToken = false;
@@ -100,14 +103,14 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
 
     nextPrompt += prompt.slice(lastIndex);
     if (textBlocks.length) nextPrompt = `${nextPrompt.trim()}\n\n${textBlocks.join("\n\n")}`;
-    const referenceImages = selectedInputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
+    const referenceImages = useConnectedImages ? connectedImages : selectedInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = selectedInputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = selectedInputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
-    const frameReferences = readFrameReferences(sourceNode, inputs);
+    const frameReferences = readFrameReferences(videoOptionsNode, inputs);
     const frameNodeIds = new Set([frameReferences.firstFrame?.id, frameReferences.lastFrame?.id].filter((id): id is string => Boolean(id)));
     const effectiveReferenceImages = referenceImages.filter((image) => !frameNodeIds.has(image.id));
 
-    if (!hasToken) {
+    if (!hasToken && !useConnectedImages) {
         return {
             prompt,
             referenceImages: advanced.klingImageReferences,

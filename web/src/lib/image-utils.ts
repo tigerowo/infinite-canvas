@@ -63,6 +63,25 @@ function detectImageFileType(bytes: Uint8Array) {
     return null;
 }
 
+export function imageMime(value: unknown) {
+    if (typeof value !== "string") return "";
+    const match = /^(?:(?:data:)?image\/([a-z0-9][a-z0-9.+-]*)|(png|jpe?g|webp|gif|svg))(?:[;,]|$)/i.exec(value.trim());
+    if (!match) return "";
+    return "image/" + (match[1] || match[2]).toLowerCase().replace(/^jpg$/, "jpeg").replace(/^svg$/, "svg+xml");
+}
+
+export function detectedImageMime(bytes: Uint8Array) {
+    const raster = detectImageFileType(bytes);
+    if (raster) return raster.mimeType;
+    const head = new TextDecoder().decode(bytes.subarray(0, 64));
+    if (/^GIF8[79]a/.test(head)) return "image/gif";
+    if (/^\s*(?:<|$)/.test(head)) {
+        const root = new DOMParser().parseFromString(new TextDecoder().decode(bytes), "application/xml").documentElement;
+        if (root.localName === "svg" && root.namespaceURI === "http://www.w3.org/2000/svg") return "image/svg+xml";
+    }
+    return "";
+}
+
 function imageFilename(name: string | undefined, extension: string) {
     const filename = name?.trim() || "reference";
     return `${filename.replace(/\.[^./\\]+$/, "") || "reference"}${extension}`;

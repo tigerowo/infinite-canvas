@@ -8,6 +8,7 @@ const ANNOUNCEMENTS = [
     <><Megaphone />TokenDance X 百亿 Token 补贴，一键登录即可接入，SD 2 Mini 低至 0.09元/秒 <a href="https://tokendance.space/" target="_blank" rel="noopener" className="underline!">查看详情</a></>,
     <><Megaphone />无限画布现已支持 RunningHub X ComfyUI 工作流</>,
     <><Megaphone />微信交流群现已开放 <a href="https://qr.tdeh.uk/ai" target="_blank" rel="noopener" className="underline!">扫码加入</a></>,
+    <><Megaphone />选生图、视频 API 前，先用 <a href="https://mozhenzhen.com/go/infinite-canvas" target="_blank" rel="noopener" className="underline!">模真真</a> 免费查真假、比价格</>,
 ];
 const DISMISSED_KEY = "infinite-canvas:announcement-dismissed";
 

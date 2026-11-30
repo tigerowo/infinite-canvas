@@ -47,12 +47,12 @@ import {
 import { normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
-import { formatBytes, formatDuration, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
+import { formatBytes, formatDuration, getDataUrlByteSize, imageMime, readImageMeta } from "@/lib/image-utils";
 import { ImageRequestError, batchCanvasImageTaskStatus, createCanvasImageTask, deleteCanvasImageTask, listCanvasImageTasks, requestEdit, requestGeneration, type CanvasImageTask } from "@/services/api/image";
 import { comfyOutputStorageKey, getWorkflowTask, isRetryableWorkflowError, submitWorkflowTask } from "@/services/api/workflow-generation";
 import { parseWorkflowRef, type WorkflowRef } from "@/lib/workflow-channel";
 import { deleteImageGenerationLogs, fetchImageGenerationLogs, saveImageGenerationLogs } from "@/services/api/generation-logs";
-import { deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, getImagePreviewRevision, imageToDataUrl, previewUrlFor, resolveImageUrl, subscribeImagePreviews, uploadImage, uploadRemoteImageToServer } from "@/services/image-storage";
+import { deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, getImagePreviewRevision, imageToDataUrl, previewUrlFor, readRemoteImageFile, resolveImageUrl, subscribeImagePreviews, uploadImage, uploadRemoteImageToServer } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceImage } from "@/types/image";
@@ -121,7 +121,7 @@ type GenerationLog = {
     lastPolledAt?: number;
 };
 
-type GenerationLogConfig = Pick<AiConfig, "channelMode" | "model" | "imageModel" | "activeChannelId" | "imageChannelId" | "quality" | "size" | "count" | "apiMode" | "streamImages" | "streamPartialImages" | "responseFormatB64Json" | "codexCli">;
+type GenerationLogConfig = Pick<AiConfig, "channelMode" | "model" | "imageModel" | "activeChannelId" | "imageChannelId" | "quality" | "imageOutputFormat" | "size" | "count" | "apiMode" | "streamImages" | "streamPartialImages" | "responseFormatB64Json" | "codexCli">;
 type RequestSnapshot = { text: string; requestConfig: AiConfig; displayConfig: GenerationLogConfig; references: ReferenceImage[]; workflowRef?: WorkflowRef };
 type GenerationCategory = { id: string; name: string; createdAt: number };
 type ResultViewMode = "all" | "category";
@@ -168,6 +168,7 @@ export default function ImagePage() {
     const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
     const [now, setNow] = useState(Date.now());
     const [workflowButtonPosition, setWorkflowButtonPosition] = useState({ x: 0, y: 0 });
+    const savedWorkflowButtonPositionRef = useRef<{ x: number; y: number } | null>(null);
     const workflowButtonRef = useRef<HTMLButtonElement>(null);
     const workflowButtonDragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null);
     const accountHistorySyncEnabledRef = useRef(false);
@@ -205,17 +206,17 @@ export default function ImagePage() {
             const storedViewMode = window.localStorage?.getItem(RESULT_VIEW_MODE_KEY);
             if (storedViewMode === "all" || storedViewMode === "category") setResultViewModeState(storedViewMode);
             const storedButtonPosition = JSON.parse(window.localStorage?.getItem(WORKFLOW_BUTTON_POSITION_KEY) || "null") as { x?: number; y?: number } | null;
-            if (typeof storedButtonPosition?.x === "number" && typeof storedButtonPosition?.y === "number") setWorkflowButtonPosition(clampWorkflowButtonPosition(storedButtonPosition));
-            else setWorkflowButtonPosition(defaultWorkflowButtonPosition());
+            if (typeof storedButtonPosition?.x === "number" && typeof storedButtonPosition?.y === "number") {
+                savedWorkflowButtonPositionRef.current = { x: storedButtonPosition.x, y: storedButtonPosition.y };
+            }
         } catch {
             // Local storage can be unavailable in restricted browser contexts.
-            setWorkflowButtonPosition(defaultWorkflowButtonPosition());
         }
 
-        // 监听窗口大小变化，拉窄窗口时自动将工作流按钮实时 clamp 限制在可视区域内，杜绝越界
         const handleResize = () => {
-            setWorkflowButtonPosition((current) => clampWorkflowButtonPosition(current));
+            setWorkflowButtonPosition(clampWorkflowButtonPosition(savedWorkflowButtonPositionRef.current ?? defaultWorkflowButtonPosition()));
         };
+        handleResize();
         window.addEventListener("resize", handleResize);
         return () => window.removeEventListener("resize", handleResize);
     }, []);
@@ -285,6 +286,7 @@ export default function ImagePage() {
 
     const persistWorkflowButtonPosition = (position: { x: number; y: number }) => {
         const nextPosition = clampWorkflowButtonPosition(position);
+        savedWorkflowButtonPositionRef.current = nextPosition;
         setWorkflowButtonPosition(nextPosition);
         try {
             window.localStorage?.setItem(WORKFLOW_BUTTON_POSITION_KEY, JSON.stringify(nextPosition));
@@ -304,7 +306,8 @@ export default function ImagePage() {
         if (!drag || drag.pointerId !== event.pointerId) return;
         const dx = event.clientX - drag.startX;
         const dy = event.clientY - drag.startY;
-        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) drag.moved = true;
+        if (!drag.moved && Math.abs(dx) <= 4 && Math.abs(dy) <= 4) return;
+        drag.moved = true;
         
         // 直接更新 DOM 样式，免去顶层 React State 的庞大整页重绘 Layout 卡顿！
         const nextPos = clampWorkflowButtonPosition({ x: drag.originX + dx, y: drag.originY + dy });
@@ -318,10 +321,10 @@ export default function ImagePage() {
         const drag = workflowButtonDragRef.current;
         if (!drag || drag.pointerId !== event.pointerId) return;
         event.currentTarget.releasePointerCapture(event.pointerId);
+        if (!drag.moved) return;
         const dx = event.clientX - drag.startX;
         const dy = event.clientY - drag.startY;
-        const finalPos = clampWorkflowButtonPosition({ x: drag.originX + dx, y: drag.originY + dy });
-        persistWorkflowButtonPosition(finalPos);
+        persistWorkflowButtonPosition({ x: drag.originX + dx, y: drag.originY + dy });
     };
 
     const addReferences = async (files?: FileList | null) => {
@@ -636,8 +639,8 @@ export default function ImagePage() {
         try {
             const dataUrl = await imageToDataUrl(image);
             const response = await fetch(dataUrl || image.dataUrl);
-            const blob = await response.blob();
-            saveAs(blob, `image-${index + 1}.${imageExtension(image.mimeType || blob.type || dataUrl || image.dataUrl)}`);
+            const file = await readRemoteImageFile(response, "image-" + (index + 1), image.mimeType);
+            saveAs(file, file.name);
         } catch (error) {
             message.error(error instanceof Error ? error.message : "图片下载失败");
         }
@@ -667,7 +670,7 @@ export default function ImagePage() {
                   width: image.width,
                   height: image.height,
                   bytes: image.bytes,
-                  mimeType: image.mimeType || "image/png",
+                  mimeType: image.mimeType || imageMime(image.dataUrl),
               }
             : await uploadImage(await imageToDataUrl(image));
         addAsset({
@@ -687,7 +690,7 @@ export default function ImagePage() {
         setSyncingImageIds((ids) => Array.from(new Set([...ids, image.id])));
         const hideLoading = message.loading("正在同步图片到云端存储...", 0);
         try {
-            const uploaded = await uploadRemoteImageToServer(image.dataUrl, "image-" + (index + 1) + "." + imageExtension(image.mimeType || image.dataUrl));
+            const uploaded = await uploadRemoteImageToServer(image.dataUrl, "image-" + (index + 1), image.mimeType);
             message.success("图片已同步到云端存储");
             return { ...image, dataUrl: uploaded.url, storageKey: uploaded.storageKey, width: uploaded.width || image.width, height: uploaded.height || image.height, bytes: uploaded.bytes || image.bytes, mimeType: uploaded.mimeType || image.mimeType };
         } catch (error) {
@@ -942,7 +945,7 @@ export default function ImagePage() {
                         const stored = await Promise.all(current.urls.map((url) => {
                             const storageKey = comfyOutputStorageKey(url);
                             return storageKey
-                                ? Promise.resolve({ url, storageKey, width: 0, height: 0, bytes: 0, mimeType: "image/png" })
+                                ? Promise.resolve({ url, storageKey, width: 0, height: 0, bytes: 0, mimeType: "" })
                                 : uploadImage(url, { token: context.token });
                         }));
                         if (!active()) return null;
@@ -1068,6 +1071,7 @@ export default function ImagePage() {
             updateConfig("imageChannelId", nextChannelId);
             updateConfig("activeChannelId", nextChannelId);
         }
+        updateConfig("imageOutputFormat", log.config.imageOutputFormat || "");
         if (log.config.quality) updateConfig("quality", log.config.quality);
         if (log.config.size) updateConfig("size", log.config.size);
         if (log.config.count) updateConfig("count", log.config.count);
@@ -1115,7 +1119,7 @@ export default function ImagePage() {
             const image = result[0];
             if (!image) throw new Error("接口没有返回图片");
             const meta = image.width && image.height && image.mimeType ? { width: image.width, height: image.height, mimeType: image.mimeType } : await readImageMeta(image.dataUrl);
-            const nextImage: GeneratedImage = { ...image, durationMs: performance.now() - itemStartedAt, width: meta.width, height: meta.height, bytes: image.bytes || getDataUrlByteSize(image.dataUrl), mimeType: image.mimeType || meta.mimeType };
+            const nextImage: GeneratedImage = { ...image, durationMs: performance.now() - itemStartedAt, width: meta.width, height: meta.height, bytes: image.bytes || getDataUrlByteSize(image.dataUrl), mimeType: image.mimeType || (image.dataUrl.startsWith("data:") ? meta.mimeType : undefined) };
             setResults((value) => updateResult(value, resultId, { status: "success", image: nextImage, durationMs: nextImage.durationMs }));
             return nextImage;
         } catch (error) {
@@ -2602,7 +2606,7 @@ function mergeBackendImageTasks(logs: GenerationLog[], tasks: CanvasImageTask[],
             id: sourceId || task.id,
             prompt: task.prompt || "",
             model: task.model || config.imageModel || config.model,
-            config: buildGenerationLogConfig({ ...config, model: task.model || config.imageModel || config.model, count: "1" }),
+            config: buildGenerationLogConfig({ ...config, model: task.model || config.imageModel || config.model, imageOutputFormat: "", count: "1" }),
             references: [],
             durationMs: 0,
             successCount: 0,
@@ -2671,7 +2675,7 @@ function imageLogFromTask(log: GenerationLog, task: CanvasImageTask): Generation
             return { ...log, task, status: "失败", durationMs, failCount: 1, errors: ["图片生成完成但没有返回图片地址"], errorDetails: [JSON.stringify(task, null, 2)], lastPolledAt: Date.now() };
         }
         const stored = task.imageStorage?.find((image) => image?.url === url);
-        const image: GeneratedImage = { id: task.id, dataUrl: url, storageKey: task.storageKey, durationMs, width: stored?.width || task.width || 0, height: stored?.height || task.height || 0, bytes: task.bytes || 0, mimeType: task.mimeType || "image/png" };
+        const image: GeneratedImage = { id: task.id, dataUrl: url, storageKey: task.storageKey, durationMs, width: stored?.width || task.width || 0, height: stored?.height || task.height || 0, bytes: task.bytes || 0, mimeType: task.mimeType || stored?.mimeType };
         return { ...log, task, status: "成功", durationMs, successCount: 1, failCount: 0, imageCount: 1, images: [image], thumbnails: [url], errors: [], errorDetails: [], lastPolledAt: Date.now() };
     }
     return { ...log, task, durationMs, lastPolledAt: Date.now() };
@@ -2833,7 +2837,7 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
                 width: log.task?.width || 0,
                 height: log.task?.height || 0,
                 bytes: log.task?.bytes || 0,
-                mimeType: log.task?.mimeType || "image/png",
+                mimeType: log.task?.mimeType,
             });
         }
     }
@@ -2898,6 +2902,7 @@ function normalizeLogConfig(log: Partial<GenerationLog>): GenerationLogConfig {
         activeChannelId: taskChannelId || log.config?.activeChannelId || log.config?.imageChannelId || "",
         imageChannelId: taskChannelId || log.config?.imageChannelId || log.config?.activeChannelId || "",
         quality: log.config?.quality || log.quality || "",
+        imageOutputFormat: log.config?.imageOutputFormat || "",
         size: log.config?.size || log.size || "",
         count: log.config?.count || String(log.imageCount || log.successCount || 1),
         apiMode: log.config?.apiMode || "images",
@@ -2931,6 +2936,7 @@ function buildGenerationLogConfig(config: AiConfig): GenerationLogConfig {
         activeChannelId: config.imageChannelId || config.activeChannelId,
         imageChannelId: config.imageChannelId,
         quality: config.quality,
+        imageOutputFormat: config.imageOutputFormat || "",
         size: config.size,
         count: config.count,
         apiMode: config.apiMode,
@@ -2939,13 +2945,6 @@ function buildGenerationLogConfig(config: AiConfig): GenerationLogConfig {
         responseFormatB64Json: config.responseFormatB64Json,
         codexCli: config.codexCli,
     };
-}
-
-function imageExtension(value: string) {
-    const lower = value.toLowerCase();
-    if (lower.includes("jpeg") || lower.includes("jpg")) return "jpg";
-    if (lower.includes("webp")) return "webp";
-    return "png";
 }
 
 function defaultWorkflowButtonPosition() {

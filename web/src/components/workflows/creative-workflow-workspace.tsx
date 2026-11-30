@@ -4,18 +4,17 @@ import { App, Button, Checkbox, Empty, Image, Input, Modal, Select, Space, Switc
 import { AlertCircle, ArrowDown, ArrowUp, Bot, CheckCircle2, Copy, Download, Edit3, FilePlus2, Globe2, Layers3, LoaderCircle, LockKeyhole, Play, Plus, Sparkles, Trash2, WandSparkles } from "lucide-react";
 import localforage from "localforage";
 import { nanoid } from "nanoid";
-import { saveAs } from "file-saver";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ImageSettingsPanel } from "@/components/image-settings-panel";
 import { ModelPicker } from "@/components/model-picker";
 import { AssetPickerModal, type InsertAssetPayload } from "@/app/(user)/canvas/components/asset-picker-modal";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
-import { formatBytes, formatDuration, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
+import { formatBytes, formatDuration, getDataUrlByteSize, imageMime, readImageMeta } from "@/lib/image-utils";
 import { createCanvasImageTask, requestEdit, requestGeneration, requestImageQuestion, type CanvasImageTask } from "@/services/api/image";
 import { saveImageGenerationLogs } from "@/services/api/generation-logs";
 import { deleteUserWorkflow, draftUserWorkflow, fetchUserConfig, fetchUserWorkflows, saveUserWorkflow, type CreativeWorkflowRecord } from "@/services/api/user-config";
-import { deleteStoredImages, imageToDataUrl, uploadImage } from "@/services/image-storage";
+import { deleteStoredImages, downloadGeneratedImage, imageToDataUrl, uploadImage } from "@/services/image-storage";
 import { channelProtocolForConfig, defaultConfig, localChannelForActiveModel, normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore } from "@/stores/use-user-store";
@@ -37,7 +36,7 @@ type WorkflowVariable = {
 
 export type WorkflowGenerationConfig = Pick<
     AiConfig,
-    "model" | "imageModel" | "imageChannelId" | "quality" | "size" | "count" | "apiMode" | "timeout" | "streamImages" | "streamPartialImages" | "responseFormatB64Json" | "codexCli"
+    "model" | "imageModel" | "imageChannelId" | "quality" | "imageOutputFormat" | "size" | "count" | "apiMode" | "timeout" | "streamImages" | "streamPartialImages" | "responseFormatB64Json" | "codexCli"
 > & {
     systemPrompt: string;
     promptTemplate: string;
@@ -682,7 +681,7 @@ export function CreativeWorkflowWorkspace({
         const performanceStartedAt = performance.now();
         const count = Math.max(1, Math.min(10, countOverride || Number(runConfig.count) || 1));
         const taskId = nanoid();
-        const taskConfig = { ...workflow.config, model, imageModel: model, imageChannelId: runtime.channelId, apiMode: runtime.apiMode, count: String(count) };
+        const taskConfig = { ...workflow.config, imageOutputFormat: runConfig.imageOutputFormat || "", model, imageModel: model, imageChannelId: runtime.channelId, apiMode: runtime.apiMode, count: String(count) };
         onWorkflowTaskStarted?.({
             taskId,
             workflowId: workflow.id,
@@ -851,7 +850,7 @@ export function CreativeWorkflowWorkspace({
                         width: meta.width,
                         height: meta.height,
                         bytes: image.bytes || getDataUrlByteSize(image.dataUrl),
-                        mimeType: image.mimeType || meta.mimeType,
+                        mimeType: image.mimeType || imageMime(image.dataUrl),
                     };
                 }),
             );
@@ -999,7 +998,7 @@ export function CreativeWorkflowWorkspace({
                         </div>
                         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 2xl:grid-cols-3">
                             {workflowTasks.map((task) => (
-                                <WorkflowTaskCard key={task.id} task={task} now={now} onCopyPrompt={() => void navigator.clipboard.writeText(task.prompt)} onDownload={(image, index) => saveAs(image.imageUrl, `workflow-task-${index + 1}.png`)} />
+                                <WorkflowTaskCard key={task.id} task={task} now={now} onCopyPrompt={() => void navigator.clipboard.writeText(task.prompt)} onDownload={(image, index) => downloadGeneratedImage(image.imageUrl, `workflow-task-${index + 1}`, image.mimeType)} />
                             ))}
                         </div>
                     </section>
@@ -1027,7 +1026,7 @@ export function CreativeWorkflowWorkspace({
                                         </div>
                                         <div className="flex justify-end gap-1">
                                             <Button size="small" icon={<Copy className="size-3.5" />} onClick={() => void navigator.clipboard.writeText(result.prompt)} />
-                                            <Button size="small" icon={<Download className="size-3.5" />} onClick={() => saveAs(result.imageUrl, `workflow-${index + 1}.png`)} />
+                                            <Button size="small" icon={<Download className="size-3.5" />} onClick={() => downloadGeneratedImage(result.imageUrl, `workflow-${index + 1}`, result.mimeType)} />
                                         </div>
                                     </div>
                                 </div>
@@ -1607,6 +1606,7 @@ function WorkflowEditorModal({
                     <ImageSettingsPanel
                         config={{ ...defaultConfig, ...workflow.config, model: workflow.config.model || defaultConfig.model, imageModel: workflow.config.imageModel || workflow.config.model || defaultConfig.imageModel }}
                         onConfigChange={(key, value) => patchConfig({ [key]: value } as Partial<WorkflowGenerationConfig>)}
+                        onOutputFormatChange={(imageOutputFormat) => patchConfig({ imageOutputFormat })}
                         theme={theme}
                         showTitle={false}
                         className="space-y-4"
@@ -1780,6 +1780,7 @@ function createWorkflowConfig(config: AiConfig): WorkflowGenerationConfig {
         imageModel: config.imageModel || config.model || defaultConfig.imageModel,
         imageChannelId: config.imageChannelId || "",
         quality: config.quality || defaultConfig.quality,
+        imageOutputFormat: "",
         size: config.size || defaultConfig.size,
         count: config.count || "1",
         apiMode: config.apiMode || "images",

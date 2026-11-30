@@ -98,6 +98,13 @@ func TestModelProtocolRequestGoldens(t *testing.T) {
 			want:    `{"model":"gpt-image-2-apimart","prompt":"scene","image_urls":["https://direct-reference.invalid/run/image/0","https://direct-reference.invalid/run/image/1"]}`,
 			uploads: `{"image":{"url":"https://upstream.invalid/v1/uploads/images","fileField":"file","responsePaths":["url"]}}`,
 		},
+		{
+			name: "apimart audio and video upload metadata", protocol: "apimart", model: "magi-2",
+			url:     "https://upstream.invalid/v1/videos/generations",
+			body:    `{"prompt":"scene","video_reference[]":["https://direct-reference.invalid/run/video/0"],"audio_reference[]":["https://direct-reference.invalid/run/audio/0"]}`,
+			want:    `{"model":"magi-2","prompt":"scene","resolution":"1080p","video_urls":["https://direct-reference.invalid/run/video/0"],"audio_urls":["https://direct-reference.invalid/run/audio/0"]}`,
+			uploads: `{"audio":{"url":"https://upstream.invalid/v1/uploads/audios","fileField":"file","responsePaths":["url"]},"video":{"url":"https://upstream.invalid/v1/uploads/videos","fileField":"file","responsePaths":["url"]}}`,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -148,7 +155,6 @@ func TestModelProtocolDirectSecurityContract(t *testing.T) {
 		{"unsupported protocol", "openai", "", "model", "", map[string]any{"prompt": "scene"}, "当前渠道不支持本地复用后端转译"},
 		{"kie required input", "kie", "", "kling-3.0-omni/image-to-video", "", map[string]any{"prompt": "scene"}, "KIE required input missing: image_urls"},
 		{"apimart required input", "apimart", "", "kling-v2-6-motion-control", "", map[string]any{"prompt": "scene"}, "motion-control 模型缺少参考图和参考视频"},
-		{"apimart video marker", "apimart", "", "doubao-seedance-2", "", map[string]any{"video_reference": []any{"https://direct-reference.invalid/run/video/0"}}, "APIMart 本地视频和音频参考暂不支持直传，请使用公网媒体地址"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

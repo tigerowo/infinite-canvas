@@ -20,7 +20,11 @@ import (
 	"github.com/tigerowo/infinite-canvas/service"
 )
 
-const apimartImageUploadPath = "/uploads/images"
+var apimartUploadPaths = map[string]string{
+	"image": "/uploads/images",
+	"audio": "/uploads/audios",
+	"video": "/uploads/videos",
+}
 
 type apimartInputConfig struct {
 	aspectField         string
@@ -48,7 +52,7 @@ func isAPIMartChannel(channel model.ModelChannel, _ string) bool {
 }
 
 func normalizeAPIMartVideoBody(body []byte, contentType string, modelName string, channel model.ModelChannel) ([]byte, string, error) {
-	payload, err := readAPIMartPayload(body, contentType, channel)
+	payload, err := readAPIMartPayload(body, contentType, channel, true)
 	if err != nil {
 		return body, contentType, err
 	}
@@ -59,13 +63,19 @@ func normalizeAPIMartVideoBody(body []byte, contentType string, modelName string
 	if finalModel != "" {
 		payload["model"] = finalModel
 	}
-	if id := strings.TrimSpace(toStringSafe(payload["draft_task_id"])); id != "" {
-		payload = map[string]any{
+	flash := finalModel == "seedance-2-5-flash" || finalModel == "doubao-seedance-2-5-flash"
+	if flash {
+		normalizeAPIMartVideoParams(payload, "seedance-2-5-flash", channel)
+	} else if id := strings.TrimSpace(toStringSafe(payload["draft_task_id"])); id != "" {
+		draftPayload := map[string]any{
 			"model":         finalModel,
 			"draft_task_id": id,
 			"resolution":    "1080p",
-			"watermark":     boolLike(payload["video_watermark"]),
 		}
+		if finalModel != "apimart-zoe" {
+			draftPayload["watermark"] = boolLike(payload["video_watermark"])
+		}
+		payload = draftPayload
 	} else {
 		normalizeAPIMartVideoParams(payload, finalModel, channel)
 	}
@@ -73,6 +83,15 @@ func normalizeAPIMartVideoBody(body []byte, contentType string, modelName string
 		return body, contentType, errors.New(errMessage)
 	}
 	delete(payload, "_apimart_reference_error")
+	if flash {
+		params := payload
+		payload = map[string]any{"model": finalModel}
+		for _, key := range []string{"prompt", "size", "duration", "resolution", "generate_audio", "image_urls", "image_with_roles", "video_urls", "audio_urls"} {
+			if value, ok := params[key]; ok {
+				payload[key] = value
+			}
+		}
+	}
 
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -81,7 +100,7 @@ func normalizeAPIMartVideoBody(body []byte, contentType string, modelName string
 	return encoded, "application/json", nil
 }
 
-func readAPIMartPayload(body []byte, contentType string, channel model.ModelChannel) (map[string]any, error) {
+func readAPIMartPayload(body []byte, contentType string, channel model.ModelChannel, video bool) (map[string]any, error) {
 	payload := map[string]any{}
 	if !strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
 		_ = json.Unmarshal(body, &payload)
@@ -112,7 +131,7 @@ func readAPIMartPayload(body []byte, contentType string, channel model.ModelChan
 		}
 		payload[key] = items
 	}
-	if err := mergeAPIMartFormFiles(payload, form, body, params["boundary"], channel); err != nil {
+	if err := mergeAPIMartFormFiles(payload, form, body, params["boundary"], channel, video); err != nil {
 		return nil, err
 	}
 	return payload, nil
@@ -130,7 +149,7 @@ func parseAPIMartFormValue(value string) any {
 	return value
 }
 
-func mergeAPIMartFormFiles(payload map[string]any, form *multipart.Form, body []byte, boundary string, channel model.ModelChannel) error {
+func mergeAPIMartFormFiles(payload map[string]any, form *multipart.Form, body []byte, boundary string, channel model.ModelChannel, video bool) error {
 	orderByKey := map[string][]bool{}
 	for key := range form.File {
 		if len(form.Value[key]) > 0 {
@@ -159,16 +178,23 @@ func mergeAPIMartFormFiles(payload map[string]any, form *multipart.Form, body []
 		if len(headers) == 0 {
 			continue
 		}
+		kind := "image"
+		switch {
+		case video && isAPIMartAudioReferenceSource(key, nil):
+			kind = "audio"
+		case video && isAPIMartVideoReferenceSource(key, nil):
+			kind = "video"
+		}
 		values := make([]any, 0, len(headers))
 		for _, header := range headers {
-			data, contentType := readAPIMartFormFileBytes(header)
+			data, contentType := readAPIMartFormFileBytes(header, kind == "image")
 			if len(data) == 0 {
 				return fmt.Errorf("APIMart file upload failed: empty file %s", header.Filename)
 			}
-			if strings.HasPrefix(strings.ToLower(contentType), "video/") || strings.HasPrefix(strings.ToLower(contentType), "audio/") {
+			if kind == "image" && (strings.HasPrefix(strings.ToLower(contentType), "video/") || strings.HasPrefix(strings.ToLower(contentType), "audio/")) {
 				return errors.New("APIMart local video/audio reference upload is not supported; use a public media URL")
 			}
-			uploaded, err := uploadAPIMartImageBytes(channel, data, normalizeAPIMartReferenceFilename(header.Filename, contentType), contentType)
+			uploaded, err := uploadAPIMartReferenceBytes(channel, kind, data, normalizeAPIMartReferenceFilename(header.Filename, contentType), contentType)
 			if err != nil {
 				return err
 			}
@@ -199,7 +225,6 @@ func mergeAPIMartFormFiles(payload map[string]any, form *multipart.Form, body []
 
 func normalizeAPIMartVideoParams(payload map[string]any, modelName string, channel model.ModelChannel) {
 	config := apimartVideoConfig(modelName)
-	config.durationField = firstNonEmpty(config.durationField, "duration")
 	if isAPIMartKlingV26MotionControlModel(modelName) {
 		config.durationField = ""
 	}
@@ -234,6 +259,20 @@ func apimartVideoConfig(modelName string) apimartInputConfig {
 	}
 
 	switch {
+	case model == "magi-2":
+		config.imageRefKind = "named_frames"
+		config.videoRefField = "video_urls"
+		config.videoRefKind = "array"
+		config.audioRefField = "audio_urls"
+		config.audioRefKind = "array"
+	case model == "seedance-2-5-flash":
+		config.maxImageRefs = 10
+		config.aspectField = "size"
+		config.imageRefKind = "seedance2"
+		config.videoRefField = "video_urls"
+		config.videoRefKind = "array"
+		config.audioRefField = "audio_urls"
+		config.audioRefKind = "array"
 	case strings.Contains(model, "seedance-2"):
 		config.aspectField = "size"
 		config.imageRefKind = "seedance2"
@@ -298,10 +337,27 @@ func apimartVideoConfig(modelName string) apimartInputConfig {
 		config.imageRefKind = "happyhorse"
 		config.videoRefField = "video_url"
 		config.videoRefKind = "single"
+	case model == "muse-video-ext":
+		config.maxImageRefs = 9
+	case model == "apimart-zoe", model == "gemini-omni-1-1-flash", model == "gemini-omni-1-1-flash-ext",
+		model == "gemini-omni-1-2-flash", model == "gemini-omni-1-2-flash-ext":
+		config.imageRefKind = "named_frames"
+		config.videoRefField = "video_urls"
+		config.videoRefKind = "array"
+		if model == "apimart-zoe" {
+			config.audioRefField = "audio_urls"
+			config.audioRefKind = "array"
+		}
+		if model == "gemini-omni-1-1-flash" {
+			config.durationField = ""
+		}
 	case strings.Contains(model, "gemini-omni-flash-preview"):
 		config.maxResolution = "720p"
 		config.videoRefField = "video_urls"
 		config.videoRefKind = "array"
+		if model == "gemini-omni-flash-preview" {
+			config.durationField = ""
+		}
 	case model == "wan3-0-video", model == "wan3-0-video-prime":
 		config.aspectField = "size"
 		config.resolutionCase = "upper_video"
@@ -622,9 +678,11 @@ func applyAPIMartVideoDefaults(payload map[string]any, modelName string) {
 	}
 	if model == "seedance-2-5" {
 		switch strings.ToLower(strings.TrimSpace(toStringSafe(payload["resolution"]))) {
-		case "2k", "4k":
+		case "2k":
 			payload["resolution"] = "720p"
 		}
+	}
+	if model == "seedance-2-5" || modelName == "seedance-2-5-flash" || modelName == "apimart-zoe" {
 		if !isEmptyValue(payload["duration"]) {
 			duration := normalizeAPIMartInt(payload["duration"])
 			if duration == -1 {
@@ -634,6 +692,83 @@ func applyAPIMartVideoDefaults(payload map[string]any, modelName string) {
 				duration = 30
 			}
 			payload["duration"] = duration
+		}
+	}
+	switch modelName {
+	case "gemini-omni-flash-preview", "gemini-omni-1.1-flash", "gemini-omni-1.1-flash-ext",
+		"gemini-omni-1.2-flash", "gemini-omni-1.2-flash-ext":
+		switch payload["resolution"] {
+		case nil, "360p", "720p", "1080p", "4k":
+		default:
+			delete(payload, "resolution")
+		}
+		if payload["aspect_ratio"] != "9:16" && payload["aspect_ratio"] != "16:9" {
+			delete(payload, "aspect_ratio")
+		}
+	}
+	switch modelName {
+	case "seedance-2-5-flash":
+		if !isEmptyValue(payload["resolution"]) && payload["resolution"] != "480p" {
+			payload["resolution"] = "720p"
+		}
+		framesOnly := hasAPIMartFirstLastImageRole(payload) && isEmptyValue(payload["video_urls"]) && isEmptyValue(payload["audio_urls"])
+		if framesOnly || payload["size"] == "auto" {
+			payload["size"] = "adaptive"
+		}
+	case "magi-2":
+		payload["resolution"] = "1080p"
+		if payload["aspect_ratio"] == "adaptive" {
+			delete(payload, "aspect_ratio")
+		}
+	case "apimart-zoe":
+		if payload["aspect_ratio"] == "auto" {
+			payload["aspect_ratio"] = "adaptive"
+		}
+	case "muse-video-ext":
+		if _, ok := payload["resolution"]; ok {
+			payload["resolution"] = "720p"
+		}
+		if payload["aspect_ratio"] == "auto" || payload["aspect_ratio"] == "adaptive" {
+			delete(payload, "aspect_ratio")
+		}
+		if d, ok := payload["duration"].(int); ok {
+			payload["duration"] = min(10, max(2, d))
+		}
+	case "gemini-omni-flash-preview":
+		if _, ok := payload["resolution"]; ok {
+			payload["resolution"] = "720p"
+		}
+	case "gemini-omni-1.1-flash-ext":
+		if frame := payload["first_frame_image"]; !isEmptyValue(frame) && isEmptyValue(payload["image_urls"]) {
+			payload["image_urls"] = []any{frame}
+			payload["generation_type"] = "frame"
+			delete(payload, "first_frame_image")
+		}
+		if isEmptyValue(payload["generation_type"]) && !isEmptyValue(payload["image_urls"]) {
+			payload["generation_type"] = "reference"
+		}
+		d, ok := payload["duration"].(int)
+		if !isEmptyValue(payload["video_urls"]) || ok && (d < 4 || d > 10 || d%2 != 0) {
+			delete(payload, "duration")
+		}
+	case "gemini-omni-1.2-flash", "gemini-omni-1.2-flash-ext":
+		task := toStringSafe(payload["omni_reference_task_type"])
+		hasVideo := !isEmptyValue(payload["video_urls"])
+		if modelName == "gemini-omni-1.2-flash-ext" && task == "" {
+			task = toStringSafe(payload["generation_type"])
+			if hasVideo && task == "" {
+				task = "auto"
+				payload["omni_reference_task_type"] = task
+			}
+		}
+		if hasVideo && (task == "edit" || task == "" || task == "auto") {
+			delete(payload, "duration")
+		} else if d, ok := payload["duration"].(int); ok {
+			limit := 15
+			if hasAPIMartLastFrameInput(payload) || hasVideo && task == "extend" {
+				limit = 10
+			}
+			payload["duration"] = min(limit, max(3, d))
 		}
 	}
 	if model == "flux-3-video" {
@@ -729,7 +864,7 @@ func applyAPIMartVideoGenerateAudioInput(payload map[string]any, modelName strin
 	enabled := boolLike(value)
 	model := normalizeAPIMartModelName(modelName)
 	switch {
-	case strings.Contains(model, "seedance-2"), strings.Contains(model, "veo") && strings.Contains(model, "official"):
+	case model == "magi-2", model == "apimart-zoe", strings.Contains(model, "seedance-2"), strings.Contains(model, "veo") && strings.Contains(model, "official"):
 		payload["generate_audio"] = enabled
 	case strings.Contains(model, "seedance-1-5"):
 		payload["audio"] = enabled
@@ -759,10 +894,18 @@ func applyAPIMartVideoGenerateAudioInput(payload map[string]any, modelName strin
 
 func clearAPIMartConflictingReferences(payload map[string]any, modelName string) {
 	model := normalizeAPIMartModelName(modelName)
+	if model == "magi-2" && (payload["omni_reference_task_type"] == "reference" || !isEmptyValue(payload["video_urls"]) || !isEmptyValue(payload["audio_urls"])) {
+		for _, key := range []string{"first_frame_image", "last_frame_image"} {
+			if frame := toStringSafe(payload[key]); frame != "" {
+				payload["image_urls"] = mergeAPIMartStringValues(payload["image_urls"], []string{frame})
+				delete(payload, key)
+			}
+		}
+	}
 	if model == "happyhorse-1-1" && !isEmptyValue(payload["first_frame_image"]) {
 		delete(payload, "image_urls")
 	}
-	if strings.Contains(model, "seedance-2") && !isEmptyValue(payload["image_with_roles"]) {
+	if modelName != "seedance-2-5-flash" && strings.Contains(model, "seedance-2") && !isEmptyValue(payload["image_with_roles"]) {
 		delete(payload, "image_urls")
 		if strings.Contains(model, "seedance-2-0") && hasAPIMartFirstLastImageRole(payload) {
 			delete(payload, "video_urls")
@@ -922,6 +1065,9 @@ func normalizeAPIMartReferenceInputs(payload map[string]any, modelName string, c
 		} else if isAPIMartImageReferenceSource(key, values) && (config.imageRefField != "" || isAPIMartDirectImageReferenceField(key)) {
 			if config.audioRefKind == "wan3" && (key == "input_reference" || key == "input_reference[]") && isEmptyValue(payload["generation_type"]) {
 				payload["generation_type"] = "reference"
+			}
+			if modelName == "magi-2" && (key == "input_reference" || key == "input_reference[]") && isEmptyValue(payload["omni_reference_task_type"]) {
+				payload["omni_reference_task_type"] = "reference"
 			}
 			setAPIMartImageReference(payload, config, key, values)
 		}
@@ -1128,7 +1274,7 @@ func isAPIMartLastFrameSource(sourceKey string) bool {
 
 func supportsAPIMartNamedFrameFields(config apimartInputConfig) bool {
 	switch config.imageRefKind {
-	case "first_last", "skyreels", "pixverse", "happyhorse", "minimax_h3":
+	case "first_last", "skyreels", "pixverse", "happyhorse", "minimax_h3", "named_frames":
 		return true
 	default:
 		return false
@@ -1353,7 +1499,7 @@ func shouldPreferAPIMartConfiguredImageField(config apimartInputConfig, sourceKe
 	if config.imageRefField == "" || config.imageRefField == directField {
 		return false
 	}
-	if config.imageRefField != "image_urls" || config.imageRefKind != "array" {
+	if config.imageRefField != "image_urls" || (config.imageRefKind != "array" && config.imageRefKind != "named_frames") {
 		return false
 	}
 	switch sourceKey {
@@ -1609,17 +1755,17 @@ func uploadAPIMartDataImage(channel model.ModelChannel, dataURI string) (string,
 	if err != nil {
 		return "", fmt.Errorf("APIMart image upload failed: %v", err)
 	}
-	return uploadAPIMartImageBytes(channel, data, normalizeAPIMartReferenceFilename("reference", contentType), contentType)
+	return uploadAPIMartReferenceBytes(channel, "image", data, normalizeAPIMartReferenceFilename("reference", contentType), contentType)
 }
 
-func uploadAPIMartImageBytes(channel model.ModelChannel, data []byte, filename string, contentType string) (string, error) {
+func uploadAPIMartReferenceBytes(channel model.ModelChannel, kind string, data []byte, filename string, contentType string) (string, error) {
 	if len(data) == 0 || strings.TrimSpace(channel.APIKey) == "" {
-		return "", errors.New("APIMart image upload failed: empty file or missing API key")
+		return "", fmt.Errorf("APIMart %s upload failed: empty file or missing API key", kind)
 	}
 	if contentType == "" || contentType == "application/octet-stream" {
 		contentType = http.DetectContentType(data)
 	}
-	if !strings.HasPrefix(strings.ToLower(contentType), "image/") {
+	if kind == "image" && !strings.HasPrefix(strings.ToLower(contentType), "image/") {
 		return "", fmt.Errorf("APIMart image upload failed: unsupported content type %s", contentType)
 	}
 
@@ -1638,7 +1784,7 @@ func uploadAPIMartImageBytes(channel model.ModelChannel, data []byte, filename s
 	}
 	_ = writer.Close()
 
-	request, err := http.NewRequest(http.MethodPost, service.BuildModelChannelURL(channel, apimartImageUploadPath), &requestBody)
+	request, err := http.NewRequest(http.MethodPost, service.BuildModelChannelURL(channel, apimartUploadPaths[kind]), &requestBody)
 	if err != nil {
 		return "", err
 	}
@@ -1647,33 +1793,37 @@ func uploadAPIMartImageBytes(channel model.ModelChannel, data []byte, filename s
 
 	response, err := service.HTTPClientForChannel(channel).Do(request)
 	if err != nil {
-		log.Printf("APIMart image upload failed: filename=%s err=%v", filename, err)
-		return "", fmt.Errorf("APIMart image upload failed: %v", err)
+		log.Printf("APIMart %s upload failed: filename=%s err=%v", kind, filename, err)
+		return "", fmt.Errorf("APIMart %s upload failed: %w", kind, err)
 	}
 	defer response.Body.Close()
 
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 512*1024))
 	if response.StatusCode >= http.StatusBadRequest {
-		log.Printf("APIMart image upload error: filename=%s status=%d body=%s", filename, response.StatusCode, strings.TrimSpace(string(body)))
-		return "", fmt.Errorf("APIMart image upload failed: %s", readUpstreamAIErrorMessage(body, response.StatusCode))
+		log.Printf("APIMart %s upload error: filename=%s status=%d body=%s", kind, filename, response.StatusCode, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("APIMart %s upload failed: %s", kind, readUpstreamAIErrorMessage(body, response.StatusCode))
 	}
 
 	var result struct {
 		URL string `json:"url"`
 	}
 	if json.Unmarshal(body, &result) != nil || strings.TrimSpace(result.URL) == "" {
-		return "", errors.New("APIMart image upload failed: no URL returned")
+		return "", fmt.Errorf("APIMart %s upload failed: no URL returned", kind)
 	}
 	return strings.TrimSpace(result.URL), nil
 }
 
-func readAPIMartFormFileBytes(header *multipart.FileHeader) ([]byte, string) {
+func readAPIMartFormFileBytes(header *multipart.FileHeader, image bool) ([]byte, string) {
 	file, err := header.Open()
 	if err != nil {
 		return nil, ""
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 32<<20))
+	limit := header.Size
+	if image {
+		limit = 32 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit))
 	if err != nil || len(data) == 0 {
 		return nil, ""
 	}
@@ -1824,7 +1974,7 @@ func apimartSizeResolution(value string) string {
 		longSide = height
 	}
 	switch {
-	case longSide >= 3500:
+	case longSide >= 3500 || width*height >= 3840*2160:
 		return "4K"
 	case longSide >= 1700:
 		return "2K"

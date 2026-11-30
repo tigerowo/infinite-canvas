@@ -336,12 +336,11 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			return nil, false
 		},
 		uploads: func(channel model.ModelChannel, kinds map[string]bool) (map[string]directAIUpload, error) {
-			if kinds["video"] || kinds["audio"] {
-				return nil, errors.New("APIMart 本地视频和音频参考暂不支持直传，请使用公网媒体地址")
-			}
 			uploads := map[string]directAIUpload{}
-			if kinds["image"] {
-				uploads["image"] = directAIUpload{URL: service.BuildModelChannelURL(channel, apimartImageUploadPath), FileField: "file", ResponsePaths: []string{"url"}}
+			for kind, path := range apimartUploadPaths {
+				if kinds[kind] {
+					uploads[kind] = directAIUpload{URL: service.BuildModelChannelURL(channel, path), FileField: "file", ResponsePaths: []string{"url"}}
+				}
 			}
 			return uploads, nil
 		},

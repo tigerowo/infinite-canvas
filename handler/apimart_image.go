@@ -13,7 +13,7 @@ import (
 )
 
 func normalizeAPIMartImageBody(body []byte, contentType string, modelName string, channel model.ModelChannel) ([]byte, string, error) {
-	payload, err := readAPIMartPayload(body, contentType, channel)
+	payload, err := readAPIMartPayload(body, contentType, channel, false)
 	if err != nil {
 		return body, contentType, err
 	}
@@ -44,9 +44,49 @@ func normalizeAPIMartImageParams(payload map[string]any, modelName string, chann
 	}
 
 	normalizeAPIMartResolution(payload, config)
+	size := payload["size"]
 	normalizeAPIMartAspect(payload, config)
+	switch modelName {
+	case "minimax-h3-image":
+		if _, _, ok := parseAPIMartSize(toStringSafe(size)); ok {
+			payload["size"] = size
+			delete(payload, "resolution")
+		}
+	case "mai-image-2.6", "mai-image-2.7":
+		maxPixels := 4_194_304
+		if modelName == "mai-image-2.6" {
+			maxPixels = 2_359_296
+		}
+		if w, h, ok := parseAPIMartSize(toStringSafe(size)); ok && w >= 768 && h >= 768 && w <= maxPixels/h {
+			payload["size"] = size
+		}
+	case "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+		w, h, ok := parseAPIMartSize(toStringSafe(size))
+		if ok && w <= 3840 && h <= 3840 && w%16 == 0 && h%16 == 0 &&
+			w <= 3*h && h <= 3*w &&
+			w*h >= 655_360 && w*h <= 8_294_400 {
+			payload["size"] = size
+		}
+	}
 	normalizeAPIMartImageCount(payload, config)
 	normalizeAPIMartImageQuality(payload, config)
+	switch modelName {
+	case "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+		if payload["output_format"] == "svg" && payload["svg"] == nil {
+			payload["svg"] = map[string]any{"model": "gpt-5.4-mini"}
+		}
+		if payload["output_format"] == "gif" && size != nil {
+			if size == "1024x1024" {
+				delete(payload, "size")
+			} else {
+				payload["size"] = size
+			}
+		}
+	case "gpt-image-2.6-ext":
+		if payload["output_format"] == "gif" {
+			delete(payload, "size")
+		}
+	}
 	if apimartImageReferenceExcluded(modelName) {
 		clearAPIMartImageReferenceFields(payload)
 	} else {
@@ -69,14 +109,25 @@ func apimartImageConfig(modelName string) apimartInputConfig {
 	}
 
 	switch {
+	case model == "minimax-h3-image":
+		config.hasOutput = true
+	case model == "mai-image-2-6", model == "mai-image-2-7":
+		config.maxResolution = "2K"
+	case model == "kling-v4-image", model == "kling-image-4-0":
+		config.minResolution = "2K"
 	case strings.Contains(model, "gpt-image-2") && strings.Contains(model, "official"):
 		config.resolutionCase = "lower"
 		config.hasQuality = true
 		config.hasOutput = true
 	case strings.Contains(model, "gpt-image-2"):
-		config.resolutionCase = "lower"
+		if model != "gpt-image-2-5-ext" {
+			config.resolutionCase = "lower"
+		}
 		config.hasQuality = true
-		config.hasOutput = false
+		switch model {
+		case "gpt-image-2-5-flare", "gpt-image-2-5-sunburst", "gpt-image-2-6-flare", "gpt-image-2-6-sunburst", "gpt-image-2-6-ext":
+			config.hasOutput = true
+		}
 	case strings.Contains(model, "gpt-4o-image"):
 		config.hasResolution = false
 	case strings.Contains(model, "gpt-image-1"):

@@ -48,6 +48,7 @@ export type CanvasNodeMetadata = {
     channelId?: string;
     size?: string;
     quality?: string;
+    imageOutputFormat?: string;
     count?: number;
     seconds?: string;
     vquality?: string;

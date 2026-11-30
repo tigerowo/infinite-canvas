@@ -27,7 +27,7 @@ import (
 )
 
 var parameterTranslationVariables = []string{
-	"model", "prompt", "size", "aspectRatio", "quality", "count", "images",
+	"model", "prompt", "size", "aspectRatio", "quality", "imageOutputFormat", "count", "images",
 	"resolution", "seconds", "mode", "negativePrompt", "generateAudio", "watermark",
 	"draftTaskId",
 	"videos", "audios", "firstFrame", "lastFrame", "voice", "audioFormat", "speed", "instructions",

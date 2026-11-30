@@ -10,6 +10,7 @@ export const translationVariableGroups = {
         ["尺寸", "size", "string", "当前图片尺寸"],
         ["宽高比", "aspectRatio", "string", "当前图片比例"],
         ["图片质量", "quality", "string", "当前图片质量"],
+        ["输出格式", "imageOutputFormat", "string", "png、jpeg、webp、gif、svg；默认时为空字符串"],
         ["生成数量", "count", "number", "本次实际请求数量"],
         ["参考图片", "images", "string[]", "普通参考图片的可用地址"],
     ],

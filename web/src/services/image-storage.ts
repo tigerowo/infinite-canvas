@@ -1,10 +1,11 @@
 "use client";
 
 import localforage from "localforage";
+import { saveAs } from "file-saver";
 
 import { nanoid } from "nanoid";
 import { createImageThumbnail } from "@/lib/image-thumbnail";
-import { readImageMeta } from "@/lib/image-utils";
+import { detectedImageMime, imageMime, readImageMeta } from "@/lib/image-utils";
 import { deleteAnonymousStorageFile, uploadAnonymousStorageFile } from "@/services/anonymous-storage";
 import { apiGet } from "@/services/api/request";
 import { comfyOutputStorageKey } from "@/services/api/workflow-generation";
@@ -282,11 +283,11 @@ export function clearAutoSyncCache(storageKey: string) {
     }
 }
 
-export async function autoSyncImage(url: string, resultId: string, storageKey?: string) {
+export async function autoSyncImage(url: string, resultId: string, storageKey?: string, mimeType?: string) {
     if (!url || storageKey) return null;
     return autoSyncToCloud(`image:${resultId}`, async () => {
         try {
-            return await uploadRemoteImageToServer(url, "image");
+            return await uploadRemoteImageToServer(url, "image", mimeType);
         } catch (error) {
             if (!url.startsWith("data:") && !url.startsWith("blob:")) throw error;
             reportStorageSyncFailure(error);
@@ -389,35 +390,53 @@ export async function uploadImage(input: string | Blob, options: UploadImageOpti
     return { url: urlObj, storageKey, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };
 }
 
-export async function uploadRemoteImageToServer(url: string, filename: string): Promise<UploadedImage> {
-    const response = await fetch(getProxyUrl(url));
+export async function readRemoteImageFile(source: string | Response, basename: string, reportedMime?: string) {
+    const response = typeof source === "string" ? await fetch(getProxyUrl(source)) : source;
     if (!response.ok) {
         const payload = await response.json().catch(() => null) as { msg?: string } | null;
         throw new Error(payload?.msg || "代理图片拉取失败：" + response.status);
     }
     const blob = await response.blob();
+    const type = imageMime(reportedMime) || imageMime(blob.type) || detectedImageMime(new Uint8Array(await blob.arrayBuffer()));
+    const ext = imageExtension(type, true);
+    return new File([blob], ext ? basename + "." + ext : basename, { type: type || blob.type });
+}
+
+export async function downloadGeneratedImage(url: string, basename: string, mimeType?: string) {
+    const ext = imageExtension(imageMime(url) || imageMime(mimeType), true);
+    if (ext) return saveAs(url, basename + "." + ext);
+    try {
+        const file = await readRemoteImageFile(url, basename);
+        saveAs(file, file.name);
+    } catch {
+        saveAs(url);
+    }
+}
+
+export async function uploadRemoteImageToServer(url: string, basename: string, reportedMime?: string): Promise<UploadedImage> {
+    const blob = await readRemoteImageFile(url, basename, reportedMime);
     const config = await loadStorageConfig();
     const userProvider = config.allowUserProvider ? loadUserStorageProvider() : null;
     if (!canUseGlobalStorage(config) && !userProvider) throw new Error("服务端对象存储未启用");
     const token = useUserStore.getState().token;
     if (userProvider?.type === "webdav") {
-        const directUpload = await uploadWebDAVImageDirect(blob, filename || `image-${nanoid()}.${imageExtension(blob.type)}`, userProvider);
+        const directUpload = await uploadWebDAVImageDirect(blob, blob.name, userProvider);
         if (directUpload) return directUpload;
     }
     if (!token) {
         if (!userProvider) throw new Error("服务端存储需要先登录");
-        const uploaded = await uploadAnonymousStorageFile<UploadedImage>(blob, filename || "image-" + nanoid() + "." + imageExtension(blob.type), toProviderPayload(userProvider));
+        const uploaded = await uploadAnonymousStorageFile<UploadedImage>(blob, blob.name, toProviderPayload(userProvider));
         return cacheAnonymousImage(uploaded, blob);
     }
     const formData = new FormData();
-    formData.append("file", blob, filename || "image-" + nanoid() + "." + imageExtension(blob.type));
+    formData.append("file", blob, blob.name);
     if (userProvider) formData.append("provider", JSON.stringify(toProviderPayload(userProvider)));
     const uploadResponse = await fetch("/api/v1/files", { method: "POST", headers: { Authorization: "Bearer " + token }, body: formData });
     const payload = (await uploadResponse.json().catch(() => null)) as { code?: number; msg?: string; data?: UploadedImage } | null;
     if (!uploadResponse.ok || payload?.code !== 0 || !payload.data) throw new Error(payload?.msg || "服务端图片上传失败");
     const meta = await readImageMeta(payload.data.url);
     if (payload.data.storageKey?.startsWith("server:")) serverUrls.set(payload.data.storageKey.slice("server:".length), payload.data.url);
-    return { ...payload.data, width: payload.data.width || meta.width, height: payload.data.height || meta.height, mimeType: payload.data.mimeType || blob.type || "image/png", bytes: payload.data.bytes || blob.size };
+    return { ...payload.data, width: payload.data.width || meta.width, height: payload.data.height || meta.height, mimeType: payload.data.mimeType || blob.type, bytes: payload.data.bytes || blob.size };
 }
 
 export function clearStorageConfigCache() {
@@ -532,9 +551,11 @@ export async function loadStorageConfig() {
     return storageConfigPromise;
 }
 
-function imageExtension(mimeType: string) {
+function imageExtension(mimeType: string, generated = false) {
     if (mimeType === "image/jpeg") return "jpg";
     if (mimeType === "image/webp") return "webp";
+    const type = imageMime(mimeType);
+    if (generated || type === "image/gif" || type === "image/svg+xml") return type.slice(6).replace(/^svg\+xml$/, "svg");
     return "png";
 }
 
