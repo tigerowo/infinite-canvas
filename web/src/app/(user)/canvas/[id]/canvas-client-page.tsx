@@ -74,7 +74,7 @@ import { CanvasZoomControls } from "../components/canvas-zoom-controls";
 import { CANVAS_ASSET_DRAG_TYPE, CanvasSidePanel } from "../components/canvas-side-panel";
 import { DEFAULT_CANVAS_AGENT_PANEL, DEFAULT_CANVAS_SIDE_PANEL, useCanvasStore } from "../stores/use-canvas-store";
 import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
-import { assistantReferenceContentFromNode, buildNodeMentionReferences, isCanvasReferenceNode } from "../utils/canvas-resource-references";
+import { assistantReferenceContentFromNode, buildAllCanvasResourceReferences, buildNodeMentionReferences, getConnectedConfigResourceNodes, getContextResourceNodes, isCanvasReferenceNode, setNodeReferenceOrder } from "../utils/canvas-resource-references";
 import { buildCanvasAgentContext } from "../agent/canvas-agent-context";
 import type { CanvasAgentAction, CanvasAgentToolResult } from "../agent/canvas-agent-tools";
 import {
@@ -1197,6 +1197,35 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         nodes.forEach((node) => map.set(node.id, buildNodeMentionReferences(node, nodes, connections)));
         return map;
     }, [connections, nodes]);
+    const mediaReferencePanel = useMemo(() => {
+        const node = dialogNodeId ? nodeById.get(dialogNodeId) : undefined;
+        if (node?.type !== CanvasNodeType.Image && node?.type !== CanvasNodeType.Video && node?.type !== CanvasNodeType.Config) return;
+
+        const connected = getContextResourceNodes(node.id, nodes, connections);
+        if (getConnectedConfigResourceNodes(node.id, nodes, connections).length) return { connected };
+
+        const positions = new Map(connected.map((item, index) => [item.id, index]));
+        if (positions.size !== connected.length) return { connected };
+
+        const frameIds = new Set(node.type === CanvasNodeType.Config && node.metadata?.generationMode !== "video"
+            ? []
+            : [node.metadata?.firstFrameNodeId, node.metadata?.lastFrameNodeId, ...(node.metadata?.klingImageNodeIds ?? [])].filter(Boolean));
+        const movableIds = new Set(connected.filter((item) => !frameIds.has(item.id)).map((item) => item.id));
+        if (node.type === CanvasNodeType.Config) return { connected, movableIds };
+        if ((!frameIds.size && !node.metadata?.klingElementList?.length) || !connections.some((connection) => connection.toNodeId === node.id && connection.referenceOrder !== undefined)) {
+            return { connected, movableIds };
+        }
+
+        const { referenceImages, referenceVideos, referenceAudios } = buildNodeGenerationContext(node.id, nodes, connections, "");
+        const inputs = node.type === CanvasNodeType.Video ? [...referenceImages, ...referenceVideos, ...referenceAudios] : referenceImages;
+        const used = new Set(inputs.map((item) => item.id));
+        const numbered = [...inputs.map((item) => connected[positions.get(item.id)!]), ...connected.filter((item) => !used.has(item.id))];
+        const mentions = buildAllCanvasResourceReferences(numbered)
+            .map((item) => ({ ...item, id: item.label }))
+            .sort((left, right) => positions.get(left.nodeId)! - positions.get(right.nodeId)!);
+        return { connected, movableIds, mentions };
+    }, [connections, dialogNodeId, nodeById, nodes]);
+
     const connectedNodesByNodeId = useMemo(() => {
         const map = new Map<string, CanvasNodeData[]>();
         connections.forEach((connection) => {
@@ -2409,7 +2438,18 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const handleConfigNodeChange = useCallback((nodeId: string, patch: Partial<CanvasNodeData["metadata"]>) => {
         setNodes((prev) => prev.map((node) => (node.id === nodeId ? applyNodeConfigPatch(node, patch) : node)));
-        const type = nodesRef.current.find((node) => node.id === nodeId)?.type;
+        const node = nodesRef.current.find((item) => item.id === nodeId);
+        const type = node?.type;
+        if ((node?.type === CanvasNodeType.Video || (node?.type === CanvasNodeType.Config && node.metadata?.generationMode === "video"))
+            && patch && ("firstFrameNodeId" in patch || "lastFrameNodeId" in patch || "klingImageNodeIds" in patch)) {
+            const metadata = { ...node.metadata, ...patch };
+            const frames = "klingImageNodeIds" in patch ? metadata.klingImageNodeIds ?? [] : [metadata.firstFrameNodeId, metadata.lastFrameNodeId];
+            setConnections((prev) => {
+                const ids = getContextResourceNodes(nodeId, nodesRef.current, prev).map((item) => item.id);
+                const pinned = new Set(frames.filter((id): id is string => Boolean(id && ids.includes(id))));
+                return pinned.size ? setNodeReferenceOrder(prev, nodeId, [...pinned, ...ids.filter((id) => !pinned.has(id))]) : prev;
+            });
+        }
         if (type === CanvasNodeType.Image || type === CanvasNodeType.Video) {
             const settings = Object.fromEntries(Object.entries(patch || {}).filter(([key, value]) =>
                 value !== undefined && (key === "size" || key === (type === CanvasNodeType.Image ? "quality" : "vquality"))));
@@ -2538,6 +2578,20 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const disconnectNodeReference = useCallback((fromNodeId: string, toNodeId: string) => {
         setConnections((prev) => prev.filter((connection) => connection.fromNodeId !== fromNodeId || connection.toNodeId !== toNodeId));
     }, []);
+
+    const moveNodeReference = useCallback((nodeId: string, movedId: string, targetId: string) => {
+        const movableIds = mediaReferencePanel?.movableIds;
+        if (nodeId !== dialogNodeId || movedId === targetId || !movableIds?.has(movedId) || !movableIds.has(targetId)) return;
+        setConnections((prev) => {
+            const ids = getContextResourceNodes(nodeId, nodesRef.current, prev).map((item) => item.id);
+            const from = ids.indexOf(movedId);
+            const to = ids.indexOf(targetId);
+            if (from < 0 || to < 0) return prev;
+            const [moved] = ids.splice(from, 1);
+            ids.splice(to, 0, moved);
+            return setNodeReferenceOrder(prev, nodeId, ids);
+        });
+    }, [dialogNodeId, mediaReferencePanel]);
 
     const startNodeReferenceSelection = useCallback((nodeId: string) => {
         setReferencePickerNodeId(nodeId);
@@ -3471,7 +3525,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                             : [];
                     const referenceImages = [...generationContext.referenceImages, ...sourceReference];
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
-                    const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
+                    const generationMetadata = {
+                        ...buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages),
+                        retryWithCurrentImageInputs: true,
+                    };
                     const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : isImageNode ? CanvasNodeType.Image : CanvasNodeType.Text];
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const imageSize = nodeSizeFromRatio(generationConfig.size, imageConfig.width, imageConfig.height) || imageConfig;
@@ -4280,9 +4337,11 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const isPanorama = isPanoramaNodeType(node.type);
             const batchRoot = node.metadata?.batchRootId ? nodesRef.current.find((item) => item.id === node.metadata?.batchRootId) : null;
             const savedImageMetadata = isCanvasImageNodeType(node.type) ? { ...batchRoot?.metadata, ...node.metadata } : undefined;
-            const hasSavedImageMetadata = Boolean(savedImageMetadata?.generationType);
+            const useCurrentImageInputs = node.type === CanvasNodeType.Image && node.metadata?.retryWithCurrentImageInputs === true;
+            const generationType = useCurrentImageInputs ? undefined : savedImageMetadata?.generationType;
+            const useSavedImageMetadata = Boolean(generationType);
             const generationConfig =
-                hasSavedImageMetadata && savedImageMetadata
+                useSavedImageMetadata && savedImageMetadata
                     ? {
                         ...effectiveConfig,
                         model: savedImageMetadata.model || effectiveConfig.imageModel || effectiveConfig.model,
@@ -4303,18 +4362,22 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 return;
             }
 
-            const context = hasSavedImageMetadata ? null : await hydrateNodeGenerationContext(buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, sourceNode.metadata?.prompt || node.metadata?.prompt || ""));
-            const prompt = (isPanorama ? savedImageMetadata?.panoramaFinalPrompt || "" : savedImageMetadata?.prompt || context?.prompt || "").trim();
+            const context = useSavedImageMetadata ? null : await hydrateNodeGenerationContext(
+                buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, sourceNode.metadata?.prompt || node.metadata?.prompt || ""),
+            ).catch((error: unknown) => {
+                if (!useCurrentImageInputs) throw error;
+                return null;
+            });
+            const prompt = (isPanorama ? savedImageMetadata?.panoramaFinalPrompt || "" : savedImageMetadata?.prompt || (useCurrentImageInputs ? "" : context?.prompt) || "").trim();
             const requestPrompt = isPanorama ? prompt : applyCameraPrompt(prompt, savedImageMetadata?.cameraControl || node.metadata?.cameraControl);
             if (!prompt && !retryWorkflowRef && !(node.type === CanvasNodeType.Video && isAutoDLConfig(generationConfig))) {
                 message.warning("找不到提示词，无法重试");
                 return;
             }
-            const generationType = savedImageMetadata?.generationType;
             const useReferenceImages = generationType ? generationType === "edit" : Boolean(context?.referenceImages.length);
             const retryReferenceImages =
-                hasSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(batchRoot || sourceNode)) : [];
-            if (useReferenceImages && !retryReferenceImages) {
+                useSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(batchRoot || sourceNode)) : [];
+            if ((useCurrentImageInputs && !context) || (useReferenceImages && !retryReferenceImages)) {
                 message.error("参考图片已丢失，无法继续重试");
                 setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails: "参考图片已丢失，无法继续重试" } } : item)));
                 return;
@@ -4375,9 +4438,9 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     ? await workflowImageTask(await submitCanvasWorkflowTask(retryWorkflowRef, generationConfig, "image", requestPrompt, useReferenceImages ? retryImages : [], [], [], retryTargetId, projectId, retryImageTaskId, () => onServerTask("workflow"), signal))
                     : await createCanvasImageTask({ ...generationConfig, quality: isPanorama && generationConfig.quality === "auto" ? "medium" : generationConfig.quality }, requestPrompt, useReferenceImages ? retryImages : [], { signal, onServerTask, nodeId: node.id, sourceId: projectId, clientTaskId: retryImageTaskId }));
                 if (!isNodeTaskActive(retryTargetId, retryImageTaskId)) return;
-                const generationMetadata = savedImageMetadata?.generationType
-                    ? { generationType: savedImageMetadata.generationType, model: generationConfig.model, channelId: generationConfig.imageChannelId || generationConfig.activeChannelId, size: generationConfig.size, quality: generationConfig.quality, count: savedImageMetadata.count || 1, references: savedImageMetadata.references }
-                    : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
+                const generationMetadata = generationType && savedImageMetadata
+                    ? { generationType, model: generationConfig.model, channelId: generationConfig.imageChannelId || generationConfig.activeChannelId, size: generationConfig.size, quality: generationConfig.quality, count: savedImageMetadata.count || 1, references: savedImageMetadata.references }
+                    : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, useCurrentImageInputs ? savedImageMetadata?.count || 1 : 1, retryImages);
                 setNodes((prev) => {
                     if (!isNodeTaskActive(retryTargetId, retryImageTaskId)) return prev;
                     let next = prev.map((item) =>
@@ -4717,17 +4780,21 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                     >
                                         <CanvasNodeReferenceBar
                                             nodeId={panelNode.id}
-                                            connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
+                                            connectedNodes={mediaReferencePanel?.connected ?? connectedNodesByNodeId.get(panelNode.id) ?? []}
                                             onDisconnect={disconnectNodeReference}
                                             onStartSelection={startNodeReferenceSelection}
+                                            movableIds={mediaReferencePanel?.movableIds}
+                                            onMove={moveNodeReference}
                                         />
                                     </CanvasConfigComposer>
                                 ) : panelNode.type === CanvasNodeType.Director ? null : (
                                     <CanvasNodePromptPanel
                                         node={panelNode}
                                         isRunning={runningNodeId === panelNode.id}
-                                        mentionReferences={mentionReferencesByNodeId.get(panelNode.id) || []}
-                                        connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
+                                        mentionReferences={mediaReferencePanel?.mentions ?? mentionReferencesByNodeId.get(panelNode.id) ?? []}
+                                        connectedNodes={mediaReferencePanel?.connected ?? connectedNodesByNodeId.get(panelNode.id) ?? []}
+                                        movableReferenceIds={mediaReferencePanel?.movableIds}
+                                        onMoveReference={moveNodeReference}
                                         videoFrameOptions={videoFrameOptionsByNodeId.get(panelNode.id) || []}
                                         videoResourceOptions={videoResourceOptionsByNodeId.get(panelNode.id) || []}
                                         onPromptChange={handleNodePromptChange}

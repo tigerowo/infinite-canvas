@@ -39,7 +39,8 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
     const useConnectedImages = sourceNode?.type === CanvasNodeType.Config && (sourceNode.metadata?.generationMode ?? "image") === "image";
     const videoOptionsNode = useConnectedImages ? undefined : sourceNode;
     if (sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
-        return buildComposerGenerationContext(inputs, prompt, videoOptionsNode, useConnectedImages);
+        const useReferenceOrder = connections.some((connection) => connection.toNodeId === nodeId && connection.referenceOrder !== undefined);
+        return buildComposerGenerationContext(inputs, prompt, videoOptionsNode, useConnectedImages, useReferenceOrder);
     }
 
     const advanced = buildCanvasVideoAdvancedContext(videoOptionsNode, inputs);
@@ -71,46 +72,47 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
     };
 }
 
-function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: string, videoOptionsNode: CanvasNodeData | undefined, useConnectedImages: boolean): NodeGenerationContext {
+function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: string, videoOptionsNode: CanvasNodeData | undefined, useConnectedImages: boolean, useReferenceOrder: boolean): NodeGenerationContext {
     const advanced = buildCanvasVideoAdvancedContext(videoOptionsNode, inputs);
     const inputByNodeId = new Map(inputs.map((input) => [input.nodeId, input]));
     const connectedImages = useConnectedImages ? inputs.flatMap(({ image }) => image ? [image] : []) : [];
     const selectedInputs: NodeGenerationInput[] = [];
     const labelByNodeId = new Map<string, string>(connectedImages.map((image, index) => [image.id, imageReferenceLabel(index)]));
     const textBlocks: string[] = [];
-    const counts = { image: 0, video: 0, audio: 0, text: 0 };
-    let hasToken = false;
-    let lastIndex = 0;
-    let nextPrompt = "";
+    const counts = { image: useReferenceOrder ? advanced.klingImageReferences.length : 0, video: 0, audio: 0, text: 0 };
+    const frameReferences = readFrameReferences(videoOptionsNode, inputs);
+    const referencePattern = /@\[node:([^\]]+)\]/g;
+    const referencedIds = new Set(Array.from(prompt.matchAll(referencePattern), (match) => match[1]));
+    const referencedInputs = useReferenceOrder
+        ? inputs.filter((input) => referencedIds.has(input.nodeId))
+        : Array.from(referencedIds, (id) => inputByNodeId.get(id));
 
-    for (const match of prompt.matchAll(/@\[node:([^\]]+)\]/g)) {
-        if (match.index === undefined) continue;
-        hasToken = true;
-        nextPrompt += prompt.slice(lastIndex, match.index);
-        const input = inputByNodeId.get(match[1]);
-        if (input && !advanced.textNodeIds.has(input.nodeId) && !advanced.referenceNodeIds.has(input.nodeId)) {
-            let label = labelByNodeId.get(input.nodeId);
-            if (!label) {
-                label = generationLabel(input.type, counts[input.type]++);
-                labelByNodeId.set(input.nodeId, label);
-                if (input.type === "text") textBlocks.push(`【${label}】\n${input.text || ""}`);
-                else selectedInputs.push(input);
-            }
-            nextPrompt += input.type === "text" ? `【${label}】` : label;
+    for (const input of referencedInputs) {
+        if (!input) continue;
+        const id = input.nodeId;
+        if (labelByNodeId.has(id) || advanced.textNodeIds.has(id) || advanced.referenceNodeIds.has(id)) continue;
+        if (useReferenceOrder && (id === frameReferences.firstFrame?.id || id === frameReferences.lastFrame?.id)) {
+            labelByNodeId.set(id, id === frameReferences.firstFrame?.id ? "首帧" : "尾帧");
+            continue;
         }
-        lastIndex = match.index + match[0].length;
+        const label = generationLabel(input.type, counts[input.type]++);
+        labelByNodeId.set(id, label);
+        if (input.type === "text") textBlocks.push(`【${label}】\n${input.text || ""}`);
+        else selectedInputs.push(input);
     }
 
-    nextPrompt += prompt.slice(lastIndex);
+    let nextPrompt = prompt.replace(referencePattern, (_, id: string) => {
+        const label = labelByNodeId.get(id) || "";
+        return label && inputByNodeId.get(id)?.type === "text" ? `【${label}】` : label;
+    });
     if (textBlocks.length) nextPrompt = `${nextPrompt.trim()}\n\n${textBlocks.join("\n\n")}`;
     const referenceImages = useConnectedImages ? connectedImages : selectedInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = selectedInputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = selectedInputs.filter((input) => !advanced.referenceNodeIds.has(input.nodeId)).map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
-    const frameReferences = readFrameReferences(videoOptionsNode, inputs);
     const frameNodeIds = new Set([frameReferences.firstFrame?.id, frameReferences.lastFrame?.id].filter((id): id is string => Boolean(id)));
     const effectiveReferenceImages = referenceImages.filter((image) => !frameNodeIds.has(image.id));
 
-    if (!hasToken && !useConnectedImages) {
+    if (!referencedIds.size && !useConnectedImages) {
         return {
             prompt,
             referenceImages: advanced.klingImageReferences,

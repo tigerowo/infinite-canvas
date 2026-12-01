@@ -43,6 +43,7 @@ export type CanvasNodeMetadata = {
     fontSize?: number;
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
+    retryWithCurrentImageInputs?: boolean;
     model?: string;
     workflowRef?: import("@/lib/workflow-channel").WorkflowRef;
     channelId?: string;
@@ -153,6 +154,7 @@ export type CanvasConnection = {
     id: string;
     fromNodeId: string;
     toNodeId: string;
+    referenceOrder?: number;
 };
 
 export type CanvasAssistantReference = {
