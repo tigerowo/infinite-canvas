@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -49,12 +50,50 @@ func prepareTokenDanceRequest(input aiProtocolRequest) (aiProtocolRequest, bool,
 	case "minimax:t2a_v2":
 		return input, false, nil
 	case "openai:image-generations":
+		if input.endpoint == "/images/edits" && (tokenDanceModel == "qwen-image-2.1-turbo" || tokenDanceModel == "qwen-image-2.1-pro") {
+			body := map[string]any{
+				"model":  input.modelName,
+				"prompt": toStringSafe(payload["prompt"]),
+				"image":  tokenDanceImageReferences(payload),
+			}
+			if size, ok := payload["size"]; ok {
+				body["size"] = size
+			}
+			if n, ok := payload["n"]; ok {
+				body["n"] = tokenDanceInt(n)
+			}
+			input.path = "/images/generations"
+			input.body, err = json.Marshal(body)
+			break
+		}
 		if input.mode == aiProtocolDirectRequest && input.endpoint == "/images/edits" {
 			input.formData = true
 		}
 		return input, true, nil
+	case "openai:legacy-image-edit":
+		references := tokenDanceImageReferences(payload)
+		images := make([]map[string]string, len(references))
+		for i, reference := range references {
+			images[i] = map[string]string{"image_url": reference}
+		}
+		body := map[string]any{
+			"model":  input.modelName,
+			"prompt": toStringSafe(payload["prompt"]),
+			"images": images,
+		}
+		for _, key := range []string{"size", "output_format", "response_format"} {
+			if value, ok := payload[key]; ok {
+				body[key] = value
+			}
+		}
+		if n, ok := payload["n"]; ok {
+			body["n"] = tokenDanceInt(n)
+		}
+		input.body, err = json.Marshal(body)
 	case "ark:image-generations":
 		input.body, err = json.Marshal(tokenDanceArkImageBody(payload, input.modelName))
+	case "kling:image-generation", "kling:long-image-generation":
+		input.body, err = json.Marshal(tokenDanceKlingImageBody(payload, input.modelName, protocol))
 	case "seedance:generations":
 		input.body, err = tokenDanceSeedanceBody(payload, input.modelName)
 	case "kling:text2video", "kling:image2video", "kling:motion-control", "kling:omni-video":
@@ -88,9 +127,14 @@ func tokenDanceRequestProtocol(modelName string, endpoint string, payload map[st
 	var candidates []string
 	switch endpoint {
 	case "/images/generations":
-		candidates = []string{"openai:image-generations", "ark:image-generations"}
+		candidates = []string{"openai:image-generations", "ark:image-generations", "kling:image-generation", "kling:long-image-generation"}
 	case "/images/edits":
-		candidates = []string{"ark:image-generations", "openai:image-generations"}
+		switch strings.ToLower(strings.TrimSpace(modelName)) {
+		case "minimax-h3-image", "minimax-h3-image-highspeed":
+			candidates = []string{"openai:legacy-image-edit"}
+		default:
+			candidates = []string{"ark:image-generations", "openai:image-generations", "kling:image-generation", "kling:long-image-generation"}
+		}
 	case "/videos":
 		candidates = tokenDanceVideoProtocolCandidates(payload)
 	case "/audio/speech":
@@ -137,6 +181,8 @@ func tokenDanceCreatePath(protocol string, endpoint string) string {
 		return endpoint
 	case "ark:image-generations":
 		return "/ark/v3/images/generations"
+	case "kling:image-generation", "kling:long-image-generation":
+		return "/kling/v2/" + strings.TrimPrefix(protocol, "kling:")
 	case "seedance:generations":
 		return "/ark/v3/generations/tasks"
 	case "kling:text2video":
@@ -288,6 +334,89 @@ func tokenDanceImageReferences(payload map[string]any) []string {
 		result = append(result, tokenDanceStrings(payload[key])...)
 	}
 	return result
+}
+
+func tokenDanceKlingImageBody(payload map[string]any, modelName string, protocol string) map[string]any {
+	contents := []map[string]string{{"type": "prompt", "text": strings.TrimSpace(toStringSafe(payload["prompt"]))}}
+	for i, reference := range tokenDanceImageReferences(payload) {
+		if prefix, data, ok := strings.Cut(reference, ","); ok && strings.HasPrefix(prefix, "data:image/") {
+			reference = data
+		}
+		contents = append(contents, map[string]string{"type": "refer_image", "id": "image" + strconv.Itoa(i+1), "url": reference})
+	}
+
+	size := toStringSafe(payload["size"])
+	width, height, hasSize := parseAPIMartSize(size)
+	longSide := max(width, height)
+	quality := normalizeKIEQualityResolution(toStringSafe(payload["quality"]))
+	settings := map[string]any{}
+	if protocol == "kling:long-image-generation" {
+		settings["skill"] = "webpage"
+		if len(contents) > 1 {
+			settings["skill"] = "ecommerce"
+		}
+		if longSide >= 1700 || !hasSize && (quality == "2K" || quality == "4K") {
+			settings["resolution"] = "2k"
+		}
+	} else {
+		switch {
+		case longSide >= 7680 || width*height >= 7680*4320:
+			settings["resolution"] = "8k"
+		case longSide >= 3500 || width*height >= 3840*2160 || !hasSize && quality == "4K":
+			settings["resolution"] = "4k"
+		}
+		var ratio string
+		if hasSize {
+			ratio, _ = nearestKIEAspectRatio(width, height)
+		} else {
+			ratio = normalizeKIEAspectRatio(size)
+		}
+		if ratio != "" {
+			settings["aspect_ratio"] = ratio
+		}
+		if n := tokenDanceInt(payload["n"]); n > 0 {
+			settings["n"] = n
+		}
+	}
+	return map[string]any{"model_name": modelName, "contents": contents, "settings": settings}
+}
+
+func copyTokenDanceKlingImageResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) bool {
+	path := request.URL.Path
+	if !service.IsTokenDanceChannel(channel) || (!strings.HasSuffix(path, "/kling/v2/image-generation") && !strings.HasSuffix(path, "/kling/v2/long-image-generation")) {
+		return false
+	}
+	payload, _ := io.ReadAll(io.LimitReader(response.Body, 512*1024))
+	var created any
+	_ = json.Unmarshal(payload, &created)
+	var urls []string
+	var errorMessage string
+	if taskID := tokenDanceStringPath(created, "data.id"); taskID != "" {
+		ctx, cancel := context.WithTimeout(request.Context(), service.HTTPClientForChannel(channel).Timeout)
+		defer cancel()
+		pollURL := request.URL.JoinPath(url.PathEscape(taskID)).String()
+		urls, errorMessage = pollAsyncImageTask(request.WithContext(ctx), channel, pollURL, func(body []byte) ([]string, bool, string) {
+			var result any
+			if err := json.Unmarshal(body, &result); err != nil {
+				return nil, false, err.Error()
+			}
+			switch tokenDanceStringPath(result, "data.0.status") {
+			case "succeeded":
+				return tokenDanceStrings(tokenDancePath(result, "data.0.outputs")), true, ""
+			case "submitted", "queued", "processing", "running":
+				return nil, false, ""
+			default:
+				if message := firstNonEmpty(tokenDanceStringPath(result, "data.0.error.message"), tokenDanceStringPath(result, "data.0.message")); message != "" {
+					return nil, false, message
+				}
+				return nil, false, readUpstreamAIErrorMessage(body, 0)
+			}
+		}, "TokenDance")
+	} else {
+		errorMessage = readUpstreamAIErrorMessage(payload, 0)
+	}
+	writeAsyncImagesResponse(w, response.StatusCode, urls, errorMessage, logContext, onFailure)
+	return true
 }
 
 func tokenDanceArkImageBody(payload map[string]any, modelName string) map[string]any {

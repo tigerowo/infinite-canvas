@@ -5,7 +5,7 @@ import { isMiniMaxChannel, miniMaxModels } from "@/lib/minimax-video";
 import { dataUrlToFile, detectedImageMime, imageMime } from "@/lib/image-utils";
 import { isKIESeedreamLayerDecompositionModel } from "@/lib/kie-models";
 import { isMimoChannel, mimoModels } from "@/lib/mimo-tts";
-import { modelChannelAttributionHeaders } from "@/lib/model-channel";
+import { isMiniMaxOfficialBaseUrl, miniMaxImageModels, modelChannelAttributionHeaders, modelChannelDefaultBaseUrls } from "@/lib/model-channel";
 import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig, normalizeGeminiBaseUrl } from "@/lib/gemini";
 import { autoSyncImage, imageToDataUrl, resolveImageUrl, type UploadedImage } from "@/services/image-storage";
 import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, directAIProviderForConfig, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
@@ -113,6 +113,7 @@ const QUALITY_ALIASES: Record<string, string> = {
     "2k": "medium",
     "4k": "high",
 };
+const MINIMAX_IMAGE_AREAS: Record<string, string> = { low: "1K", standard: "1K", medium: "2K", hd: "2K", high: "4K" };
 const IMAGE_MIME = "";
 const IMAGE_REQUEST_TIMEOUT_SECONDS = 600;
 const PROMPT_REWRITE_GUARD_PREFIX = "Use the following text as the complete prompt. Do not rewrite it:";
@@ -141,8 +142,7 @@ function greatestCommonDivisor(a: number, b: number) {
     return a;
 }
 
-function resolveSize(quality: string, ratio: string): string | undefined {
-    const basePixels = QUALITY_BASE[quality];
+function resolveSize(quality: string, ratio: string, basePixels = QUALITY_BASE[quality]): string | undefined {
     if (!basePixels || ratio === "auto" || !ratio) return undefined;
 
     const parts = ratio.split(":");
@@ -661,13 +661,62 @@ function withSystemMessage(config: AiConfig, messages: ChatCompletionMessage[]) 
     return systemPrompt ? [{ role: "system" as const, content: systemPrompt }, ...messages] : messages;
 }
 
-async function requestImageGenerationSingle(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, params: ImageRequestParams): Promise<GeneratedImage[]> {
+function isMiniMaxMetasoBaseUrl(baseUrl = "") {
+    return baseUrl.trim().replace(/\/+$/, "") === modelChannelDefaultBaseUrls.minimax;
+}
+
+function miniMaxImageProvider(config: AiConfig) {
+    if (!miniMaxImageModels.includes(config.model)) return;
+    const channelId = channelIdForActiveModel(config);
+    const channel = config.channelMode === "remote"
+        ? config.publicChannels.find((item) => item.id === channelId)
+        : localChannelForActiveModel(config);
+    if (channel?.protocol !== "minimax") return;
+    if (isMiniMaxOfficialBaseUrl(channel.baseUrl)) return "official";
+    if (config.model === miniMaxImageModels[0] && isMiniMaxMetasoBaseUrl(channel.baseUrl) && (!usesAccountProxy(config) || channel.id === channelId)) return "metaso";
+}
+
+async function createMiniMaxImageBody(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams, metaso: boolean) {
+    const body: Record<string, unknown> = {
+        model: config.model,
+        prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
+        ...(!metaso ? { n: params.n } : {}),
+    };
+    const size = config.size.trim().toLowerCase();
+    if (/^\d+x\d+$/.test(size)) {
+        body.size = size;
+    } else if (metaso) {
+        const ratio = size && size !== "auto" ? size : "";
+        const area = MINIMAX_IMAGE_AREAS[params.quality];
+        if (ratio || area) body.size = resolveSize(params.quality, ratio || "16:9", area ? Number.parseInt(area, 10) * 1024 : 1920);
+    } else {
+        if (size && size !== "auto") body.aspect_ratio = size;
+        const area = MINIMAX_IMAGE_AREAS[params.quality];
+        if (area) body.area = area;
+    }
+    if (references.length) {
+        body.images = await Promise.all(references.map(async (reference) => ({ image_url: await imageToDataUrl(reference) })));
+    }
+    if (config.imageOutputFormat) body.output_format = config.imageOutputFormat;
+    if (!metaso) {
+        if (config.responseFormatB64Json) body.response_format = "b64_json";
+        else if (config.streamImages) body.stream = true;
+    }
+    return body;
+}
+
+async function requestImageGenerationSingle(
+    config: AiConfig & { seedIndex?: number; seedCount?: number },
+    prompt: string,
+    params: ImageRequestParams,
+    preparedRequest?: { endpoint: "/images/generations" | "/images/edits"; body: Record<string, unknown>; metaso: boolean },
+): Promise<GeneratedImage[]> {
     const mime = IMAGE_MIME;
 
-    if (isGeminiConfig(config)) return requestGeminiImageSingle(config, prompt, [], params);
+    if (!preparedRequest && isGeminiConfig(config)) return requestGeminiImageSingle(config, prompt, [], params);
 
     // 针对 Agnes 渠道文生图模型定制精简 Payload，避免传入官方文档未声明的 seed 参数。
-    if (isAgnesImageModel(config.model)) {
+    if (!preparedRequest && isAgnesImageModel(config.model)) {
         const body: Record<string, unknown> = {
             model: config.model,
             prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
@@ -702,34 +751,41 @@ async function requestImageGenerationSingle(config: AiConfig & { seedIndex?: num
         );
     }
 
-    const body: Record<string, unknown> = {
+    const endpoint = preparedRequest?.endpoint ?? "/images/generations";
+    const body = preparedRequest?.body ?? {
         model: config.model,
         prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
     };
-    applyImageGenerationParams(body, config, params);
-    applyImageGenerationOptions(body, config, params);
+    if (!preparedRequest) {
+        applyImageGenerationParams(body, config, params);
+        applyImageGenerationOptions(body, config, params);
+    }
 
-    const directProvider = !usesAccountProxy(config) ? directAIProviderForConfig(config) : null;
+    const directProvider = !usesAccountProxy(config)
+        ? (preparedRequest ? (preparedRequest.metaso ? "metaso" : null) : directAIProviderForConfig(config))
+        : null;
     if (directProvider) {
         const { requestDirectImages } = await import("@/services/api/direct-ai");
-        return parseImagePayload(await requestDirectImages(config, directProvider, "/images/generations", body, params.timeoutSeconds, params.signal), mime);
+        return parseImagePayload(await requestDirectImages(config, directProvider, endpoint, body, params.timeoutSeconds, params.signal), mime);
     }
 
     return requestAndParseImages(
         config,
-        "/images/generations",
+        endpoint,
         body,
         params.timeoutSeconds,
         () =>
-            requestWithTransientRetry(() =>
-                withTimeout(params.timeoutSeconds, params.signal, (signal) =>
-                    fetch(aiApiUrl(config, "/images/generations"), {
-                        method: "POST",
-                        headers: aiHeaders(config, "application/json"),
-                        body: JSON.stringify(body),
-                        signal,
-                    }),
-                ),
+            requestWithTransientRetry(
+                () =>
+                    withTimeout(params.timeoutSeconds, params.signal, (signal) =>
+                        fetch(aiApiUrl(config, endpoint), {
+                            method: "POST",
+                            headers: aiHeaders(config, "application/json"),
+                            body: JSON.stringify(body),
+                            signal,
+                        }),
+                    ),
+                preparedRequest ? 0 : undefined,
             ),
         async (response) => {
             if (config.streamImages && isEventStreamResponse(response)) {
@@ -982,8 +1038,15 @@ async function requestImages(config: AiConfig & { seedIndex?: number; seedCount?
     assertImageReferencesSupported(config.model, references);
     if (config.imageOutputFormat === "gif" || config.imageOutputFormat === "svg") config = { ...config, streamImages: "" };
     const params = { ...createImageRequestParams(config), signal };
-    const inputImageDataUrls = references.length ? await Promise.all(references.map((image) => imageToDataUrl(image))) : [];
-    const useConcurrentSingleRequests = isGeminiConfig(config) || config.apiMode === "responses" || config.apiMode === "chat" || config.codexCli || config.streamImages || isZhipuImageModel(config.model);
+    const miniMax = miniMaxImageProvider(config);
+    const metaso = miniMax === "metaso";
+    if (miniMax && params.n <= (metaso ? 1 : 10)) {
+        const endpoint = references.length ? "/images/edits" : "/images/generations";
+        const body = await createMiniMaxImageBody(config, prompt, references, params, metaso);
+        return requestImageGenerationSingle(config, prompt, params, { endpoint, body, metaso });
+    }
+    const inputImageDataUrls = !miniMax && references.length ? await Promise.all(references.map((image) => imageToDataUrl(image))) : [];
+    const useConcurrentSingleRequests = miniMax || isGeminiConfig(config) || config.apiMode === "responses" || config.apiMode === "chat" || config.codexCli || config.streamImages || isZhipuImageModel(config.model);
     if (params.n > 1 && useConcurrentSingleRequests) {
         const results = await Promise.allSettled(Array.from({ length: params.n }, () => requestImages({ ...config, count: "1" }, prompt, references, signal)));
         const images = results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
@@ -1114,6 +1177,12 @@ async function createCanvasImageTaskRequest(config: AiConfig & { seedIndex?: num
     const tokenHeaders = { ...aiHeaders(config), ...taskChannelHeader };
     const jsonHeaders = { ...aiHeaders(config, "application/json"), ...taskChannelHeader };
     const meta = { nodeId: options.nodeId || "", source: options.source || "canvas", sourceId: options.sourceId || "", clientTaskId: options.clientTaskId || "", prompt, channelId: taskChannelId };
+    const miniMax = miniMaxImageProvider(config);
+    if (miniMax) {
+        const endpoint = references.length ? "/images/edits" : "/images/generations";
+        const body = await createMiniMaxImageBody(config, prompt, references, params, miniMax === "metaso");
+        return { method: "POST", headers: jsonHeaders, body: JSON.stringify({ endpoint, ...meta, request: body }) };
+    }
     if (isGeminiConfig(config)) {
         const body = await createGeminiImageBody(config, prompt, references, params);
         return {
@@ -1281,7 +1350,11 @@ export async function fetchImageModels(config: AiConfig) {
     const channel = localChannelForActiveModel(config);
     if (channel?.protocol === "gemini") return fetchGeminiModels(channel.baseUrl, channel.apiKey);
     if (channel?.protocol === "autodl") return (await fetchAutoDLWorkflows(channel.baseUrl)).map((workflow) => workflow.uuid);
-    if (isMiniMaxChannel(channel)) return [...miniMaxModels];
+    if (isMiniMaxChannel(channel)) {
+        if (isMiniMaxOfficialBaseUrl(channel?.baseUrl)) return [...miniMaxModels, ...miniMaxImageModels];
+        if (isMiniMaxMetasoBaseUrl(channel?.baseUrl)) return [...miniMaxModels, miniMaxImageModels[0]];
+        return [...miniMaxModels];
+    }
     if (isMimoChannel(channel || { baseUrl: config.baseUrl })) return [...mimoModels];
     if (channel?.protocol === "ark" && buildApiUrl(channel.baseUrl, "").toLowerCase().endsWith("/api/plan/v3")) return [
         "doubao-seed-2.0-mini",

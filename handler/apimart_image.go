@@ -265,7 +265,7 @@ func copyAPIMartImageResponse(w http.ResponseWriter, response *http.Response, re
 
 	payload, _ := io.ReadAll(response.Body)
 	if imageURLs, ok := readAPIMartDirectImageURLs(payload); ok {
-		writeAPIMartImagesResponse(w, response.StatusCode, imageURLs, logContext)
+		writeAsyncImagesResponse(w, response.StatusCode, imageURLs, "", logContext, nil)
 		return true
 	}
 
@@ -277,20 +277,12 @@ func copyAPIMartImageResponse(w http.ResponseWriter, response *http.Response, re
 		return true
 	}
 
-	imageURLs, errorMessage := pollAPIMartImageTask(request, channel, taskID)
-	if errorMessage != "" {
-		if onFailure != nil {
-			onFailure()
-		}
-		writeAPIMartImageError(w, response.StatusCode, errorMessage, logContext)
-		return true
-	}
-	writeAPIMartImagesResponse(w, response.StatusCode, imageURLs, logContext)
+	imageURLs, errorMessage := pollAsyncImageTask(request, channel, buildAPIMartTaskURL(channel, taskID), readAPIMartImageTaskResult, "APIMart")
+	writeAsyncImagesResponse(w, response.StatusCode, imageURLs, errorMessage, logContext, onFailure)
 	return true
 }
 
-func pollAPIMartImageTask(request *http.Request, channel model.ModelChannel, taskID string) ([]string, string) {
-	pollURL := buildAPIMartTaskURL(channel, taskID)
+func pollAsyncImageTask(request *http.Request, channel model.ModelChannel, pollURL string, readResult func([]byte) ([]string, bool, string), provider string) ([]string, string) {
 	for attempt := 0; attempt < 300; attempt++ {
 		if attempt > 0 {
 			select {
@@ -314,18 +306,18 @@ func pollAPIMartImageTask(request *http.Request, channel model.ModelChannel, tas
 		if response.StatusCode >= http.StatusBadRequest {
 			return nil, readUpstreamAIErrorMessage(body, response.StatusCode)
 		}
-		imageURLs, done, errorMessage := readAPIMartImageTaskResult(body)
+		imageURLs, done, errorMessage := readResult(body)
 		if errorMessage != "" {
 			return nil, errorMessage
 		}
 		if done {
 			if len(imageURLs) == 0 {
-				return nil, "APIMart image task completed but returned no image URL"
+				return nil, provider + " image task completed but returned no image URL"
 			}
 			return imageURLs, ""
 		}
 	}
-	return nil, "APIMart image task timed out"
+	return nil, provider + " image task timed out"
 }
 
 func readAPIMartImageTaskResult(payload []byte) ([]string, bool, string) {
@@ -430,7 +422,14 @@ func readAPIMartDirectImageURLs(payload []byte) ([]string, bool) {
 	return urls, len(urls) > 0
 }
 
-func writeAPIMartImagesResponse(w http.ResponseWriter, statusCode int, imageURLs []string, logContext aiLogContext) {
+func writeAsyncImagesResponse(w http.ResponseWriter, statusCode int, imageURLs []string, errorMessage string, logContext aiLogContext, onFailure func()) {
+	if errorMessage != "" {
+		if onFailure != nil {
+			onFailure()
+		}
+		writeAsyncImageError(w, statusCode, errorMessage, logContext)
+		return
+	}
 	items := make([]map[string]any, 0, len(imageURLs))
 	for _, imageURL := range imageURLs {
 		items = append(items, map[string]any{"url": imageURL})
@@ -441,7 +440,7 @@ func writeAPIMartImagesResponse(w http.ResponseWriter, statusCode int, imageURLs
 	}
 	encoded, err := json.Marshal(converted)
 	if err != nil {
-		writeAPIMartImageError(w, statusCode, err.Error(), logContext)
+		writeAsyncImageError(w, statusCode, err.Error(), logContext)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -450,7 +449,7 @@ func writeAPIMartImagesResponse(w http.ResponseWriter, statusCode int, imageURLs
 	saveAIProxyLog(logContext, statusCode, string(encoded), "")
 }
 
-func writeAPIMartImageError(w http.ResponseWriter, statusCode int, message string, logContext aiLogContext) {
+func writeAsyncImageError(w http.ResponseWriter, statusCode int, message string, logContext aiLogContext) {
 	if statusCode < http.StatusBadRequest {
 		statusCode = http.StatusBadGateway
 	}

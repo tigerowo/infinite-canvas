@@ -1,3 +1,4 @@
+import { detectedImageMime } from "@/lib/image-utils";
 import { tokenDanceAppUrl } from "@/lib/model-channel";
 import { collectHTTPURLs, firstString, normalizeDirectStatus, readDirectError, readNumber, readPath, readString, uniqueHTTPURLs } from "./shared";
 import type { DirectProtocolAdapter } from "./types";
@@ -24,6 +25,8 @@ export function tokenDanceGatewayURL(baseUrl: string, path: string) {
 function pollPath(protocol: string, taskId: string) {
     const id = encodeURIComponent(taskId);
     switch (protocol) {
+        case "kling:image-generation":
+        case "kling:long-image-generation": return `/kling/v2/${protocol.slice("kling:".length)}/${id}`;
         case "seedance:generations": return `/ark/v3/generations/tasks/${id}`;
         case "kling:text2video": return `/kling/v1/text2video/${id}`;
         case "kling:image2video": return `/kling/v1/image2video/${id}`;
@@ -82,7 +85,13 @@ function imageURLs(payload: unknown) {
     const openAIImages = Array.isArray(data) ? data.flatMap((item) => {
         const url = readString(readPath(item, "url"));
         const base64 = readString(readPath(item, "b64_json"));
-        return url ? [url] : base64 ? [base64.startsWith("data:") ? base64 : `data:image/png;base64,${base64}`] : [];
+        if (url || !base64 || base64.startsWith("data:")) return [url || base64].filter(Boolean);
+        let mime = "";
+        try {
+            const header = atob(base64.replace(/\s/g, "").slice(0, 16));
+            mime = detectedImageMime(Uint8Array.from(header, (character) => character.charCodeAt(0)));
+        } catch {}
+        return [`data:${mime || "image/png"};base64,${base64}`];
     }) : [];
     const values = [
         data,
@@ -146,5 +155,16 @@ export const tokenDanceDirectProtocol: DirectProtocolAdapter = {
             ...(error ? { error: { message: error } } : {}),
             model,
         };
+    },
+};
+
+export const tokenDanceKlingImageProtocol: DirectProtocolAdapter = {
+    ...tokenDanceDirectProtocol,
+    readCreatedImageURLs: undefined,
+    readImagePoll(payload) {
+        const done = taskStatus(payload) === "completed";
+        const outputs = done ? readPath(payload, "data.0.outputs") : [];
+        const urls = Array.isArray(outputs) ? uniqueHTTPURLs(outputs.map((item) => readString(readPath(item, "url")))) : [];
+        return { urls, done, error: "" };
     },
 };

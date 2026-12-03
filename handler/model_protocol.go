@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -62,7 +65,8 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			return path, true
 		},
-		prepare: prepareTokenDanceRequest,
+		prepare:      prepareTokenDanceRequest,
+		copyResponse: copyTokenDanceKlingImageResponse,
 		videoResponse: func(payload []byte, request *http.Request, channel model.ModelChannel, modelName string, status bool) ([]byte, bool) {
 			return transformTokenDanceVideoResponse(payload, request, channel, modelName, status)
 		},
@@ -168,6 +172,15 @@ var builtinAIProtocols = []aiProtocolAdapter{
 	{
 		id: service.ModelChannelProtocolMiniMax,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
+			if (path == "/images/generations" || path == "/images/edits") && service.IsMiniMaxMetasoImageChannel(channel, modelName) {
+				return "/v2/image_generation", true
+			}
+			if (path == "/images/generations" || path == "/images/edits") && service.IsMiniMaxOfficialImageChannel(channel, modelName) {
+				if strings.HasSuffix(strings.TrimRight(strings.TrimSpace(channel.BaseURL), "/"), "/v1") {
+					return path, true
+				}
+				return "/v1" + path, true
+			}
 			if service.IsMiniMaxChannel(channel) && service.IsMiniMaxTTSModelName(modelName) && path == "/audio/speech" {
 				return "/v1/t2a_v2", true
 			}
@@ -186,7 +199,13 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			return path, true
 		},
 		prepare:      prepareMiniMaxTTSRequest,
-		copyResponse: copyMiniMaxTTSResponse,
+		copyResponse: func(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) bool {
+			if (logContext.Endpoint == "/images/generations" || logContext.Endpoint == "/images/edits") && service.IsMiniMaxMetasoImageChannel(channel, logContext.Model) {
+				copyMetasoImageResponse(w, response, request, channel, logContext, onFailure)
+				return true
+			}
+			return copyMiniMaxTTSResponse(w, response, request, channel, logContext, onFailure)
+		},
 		videoResponse: func(payload []byte, request *http.Request, channel model.ModelChannel, modelName string, status bool) ([]byte, bool) {
 			if status && isMiniMaxH3Channel(channel, modelName) && strings.Contains(request.URL.Path, "/v2/query/video_generation/") {
 				return transformMiniMaxVideoTaskResponse(payload)
@@ -412,6 +431,47 @@ func prepareAIProtocolRequest(input aiProtocolRequest) (aiProtocolRequest, strin
 		}
 	}
 	return input, "", nil
+}
+
+func copyMetasoImageResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) {
+	payload, _ := io.ReadAll(io.LimitReader(response.Body, 512*1024))
+	var created struct {
+		TaskID string `json:"task_id"`
+	}
+	errorMessage := ""
+	var urls []string
+	if json.Unmarshal(payload, &created) != nil || created.TaskID == "" {
+		errorMessage = readUpstreamAIErrorMessage(payload, 0)
+	} else {
+		pollURL := service.BuildModelChannelURL(channel, "/v2/query/image_generation/"+url.PathEscape(created.TaskID))
+		ctx, cancel := context.WithTimeout(request.Context(), service.HTTPClientForChannel(channel).Timeout)
+		defer cancel()
+		urls, errorMessage = pollAsyncImageTask(request.WithContext(ctx), channel, pollURL, readMetasoImageTaskResult, "METASO")
+	}
+	writeAsyncImagesResponse(w, response.StatusCode, urls, errorMessage, logContext, onFailure)
+}
+
+func readMetasoImageTaskResult(payload []byte) ([]string, bool, string) {
+	var result map[string]any
+	if err := json.Unmarshal(payload, &result); err != nil {
+		return nil, false, err.Error()
+	}
+	if message := readStringPath(result, "error.message"); message != "" {
+		return nil, false, message
+	}
+	switch readStringPath(result, "task.status") {
+	case "queued", "running":
+		return nil, false, ""
+	case "succeeded":
+		if imageURL, err := url.Parse(readStringPath(result, "task.content.url")); err == nil && imageURL.Host != "" && (imageURL.Scheme == "https" || imageURL.Scheme == "http") {
+			return []string{imageURL.String()}, true, ""
+		}
+		return nil, true, ""
+	case "failed":
+		return nil, false, firstNonEmpty(readStringPath(result, "task.error_message"), "秘塔图片任务失败")
+	default:
+		return nil, false, "秘塔图片任务返回了无效状态"
+	}
 }
 
 func copyAIProtocolResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, context aiLogContext, onFailure func()) bool {

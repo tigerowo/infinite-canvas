@@ -7,8 +7,8 @@ import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { buildApiUrl, localChannelForActiveModel, type AiConfig, type DirectAIProvider } from "@/stores/use-config-store";
 import { directProtocolAdapters } from "./protocols/direct-registry";
-import { isPlainRecord, readPath, readString } from "./protocols/shared";
-import { tokenDanceRecoveryMessage, tokenDanceTaskID } from "./protocols/tokendance";
+import { firstHTTPURL, isPlainRecord, readDirectError, readPath, readString } from "./protocols/shared";
+import { tokenDanceKlingImageProtocol, tokenDanceRecoveryMessage, tokenDanceTaskID } from "./protocols/tokendance";
 import type { DirectProtocolAdapter, DirectVideoResponse } from "./protocols/types";
 
 type DirectRequestBody = Record<string, unknown> | FormData;
@@ -22,6 +22,20 @@ type SerializedDirectBody = { body: unknown; references: DirectReference[] };
 
 const DIRECT_REFERENCE_HOST = "direct-reference.invalid";
 const DIRECT_IMAGE_POLL_INTERVAL_MS = 2000;
+
+const metasoImageProtocol: Omit<DirectProtocolAdapter, "readCreatedVideoStatus" | "readVideoPoll"> = {
+    pollPath: (taskId) => `query/image_generation/${encodeURIComponent(taskId)}`,
+    readTaskId: (payload) => readString(readPath(payload, "task_id")),
+    readError: readDirectError,
+    readImagePoll(payload) {
+        const status = readPath(payload, "task.status");
+        const done = status === "succeeded";
+        const url = done ? firstHTTPURL(readPath(payload, "task.content.url")) : "";
+        const error = status === "failed" ? readString(readPath(payload, "task.error_message")) || "秘塔图片任务失败"
+            : done || status === "queued" || status === "running" ? "" : "秘塔图片任务返回了无效状态";
+        return { done, urls: url ? [url] : [], error };
+    },
+};
 
 export async function autoDLReferenceURL(reference: ReferenceImage | ReferenceVideo | ReferenceAudio, providerName = "AutoDL") {
     for (const value of [reference.url, "dataUrl" in reference ? reference.dataUrl : ""]) {
@@ -57,20 +71,32 @@ function publicReferenceURL(value?: string) {
     }
 }
 
-export async function requestDirectImages(config: AiConfig, provider: DirectAIProvider, endpoint: "/images/generations" | "/images/edits", body: DirectRequestBody, timeoutSeconds: number, signal?: AbortSignal): Promise<DirectImageResponse> {
+export async function requestDirectImages(config: AiConfig, provider: DirectAIProvider | "metaso", endpoint: "/images/generations" | "/images/edits", body: DirectRequestBody, timeoutSeconds: number, signal?: AbortSignal): Promise<DirectImageResponse> {
     const startedAt = Date.now();
-    const { plan, requestBody, apiKey, protocol } = await prepareDirectRequest(config, provider, endpoint, body);
+    let prepared;
+    if (provider === "metaso") {
+        const channel = requireDirectChannel(config);
+        const baseUrl = channel.baseUrl.trim().replace(/\/+$/, "");
+        prepared = {
+            plan: { url: `${baseUrl}/v2/image_generation`, contentType: "application/json", protocol: undefined },
+            requestBody: body, apiKey: channel.apiKey, protocol: metasoImageProtocol,
+        };
+    } else {
+        prepared = await prepareDirectRequest(config, provider, endpoint, body);
+    }
+    const { plan, requestBody, apiKey, protocol } = prepared;
     const created = await requestDirectJSON(protocol, plan.url, apiKey, plan.contentType, requestBody, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
     const directUrls = protocol.readCreatedImageURLs?.(created) || [];
     if (directUrls.length) return directImageResponse(directUrls);
     const rawTaskId = protocol.readTaskId(created);
     if (!rawTaskId) throw new Error(protocol.readError(created) || "图片接口没有返回结果或任务 ID");
     const taskId = provider === "tokendance" ? tokenDanceTaskID(plan.protocol, rawTaskId) : rawTaskId;
+    const pollURL = provider === "metaso" ? new URL(protocol.pollPath(taskId), plan.url).href : "";
 
     for (;;) {
         const waitMs = Math.min(DIRECT_IMAGE_POLL_INTERVAL_MS, remainingTimeoutMs(startedAt, timeoutSeconds));
         await delay(waitMs, signal);
-        const payload = await requestDirectJSON(protocol, directPollURL(config, protocol, taskId), apiKey, "", undefined, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
+        const payload = await requestDirectJSON(protocol, pollURL || directPollURL(config, protocol, taskId), apiKey, "", undefined, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
         const result = protocol.readImagePoll(payload);
         if (result.error) throw new Error(result.error);
         if (result.urls.length) return directImageResponse(result.urls);
@@ -130,7 +156,9 @@ async function prepareDirectRequest(config: AiConfig, provider: DirectAIProvider
         body: serialized.body,
     });
     if (plan.provider !== provider) throw new Error("前后端渠道识别结果不一致");
-    const protocol = directProtocolAdapters[provider];
+    const protocol = provider === "tokendance" && (plan.protocol === "kling:image-generation" || plan.protocol === "kling:long-image-generation")
+        ? tokenDanceKlingImageProtocol
+        : directProtocolAdapters[provider];
     const replaced = await uploadAndReplaceReferences(protocol, plan, serialized.references, channel.apiKey);
     const requestBody = plan.formData ? restoreDirectFormData(replaced) : replaced;
     return { plan, requestBody, apiKey: channel.apiKey, protocol };
@@ -267,7 +295,8 @@ async function uploadAndReplaceReferences(protocol: DirectProtocolAdapter, plan:
             return;
         }
         if (!spec && plan.provider === "tokendance" && reference.kind === "image") {
-            uploaded.set(reference.marker, plan.formData ? reference.file : await readFileAsDataUrl(reference.file));
+            const value = plan.formData ? reference.file : await readFileAsDataUrl(reference.file);
+            uploaded.set(reference.marker, typeof value === "string" && protocol === tokenDanceKlingImageProtocol ? value.slice(value.indexOf(",") + 1) : value);
             return;
         }
         if (!spec) throw new Error(`${plan.provider} 不支持上传本地${directReferenceKindName(reference.kind)}`);
@@ -335,7 +364,7 @@ function restoreDirectFormData(value: unknown) {
     return formData;
 }
 
-async function requestDirectJSON(protocol: DirectProtocolAdapter, url: string, apiKey: string, contentType: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal) {
+async function requestDirectJSON(protocol: Pick<DirectProtocolAdapter, "rawAuthorization" | "headers" | "readError">, url: string, apiKey: string, contentType: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal) {
     const controller = new AbortController();
     const timeout = timeoutMs ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
     try {
@@ -371,7 +400,7 @@ async function readDirectResponse(response: Response): Promise<unknown> {
     }
 }
 
-function directPollURL(config: AiConfig, protocol: DirectProtocolAdapter, taskId: string) {
+function directPollURL(config: AiConfig, protocol: Pick<DirectProtocolAdapter, "pollURL" | "pollPath">, taskId: string) {
     const channel = requireDirectChannel(config);
     if (protocol.pollURL) return protocol.pollURL(channel.baseUrl, taskId);
     return buildApiUrl(channel.baseUrl, protocol.pollPath(taskId));

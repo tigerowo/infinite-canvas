@@ -59,8 +59,22 @@ func init() {
 	minimax.buildURL = func(channel model.ModelChannel, path string) string {
 		return normalizeModelChannelBaseURL(channel.BaseURL) + path
 	}
-	minimax.models = func(model.ModelChannel) ([]string, error) { return MiniMaxModels(), nil }
-	minimax.testModel = func(_ model.ModelChannel, modelName string) (string, error) {
+	minimax.models = func(channel model.ModelChannel) ([]string, error) {
+		models := MiniMaxModels()
+		if isMiniMaxOfficialChannel(channel) {
+			models = append(models, miniMaxImageModels[:]...)
+		} else if isMiniMaxMetasoChannel(channel) {
+			models = append(models, miniMaxImageModels[0])
+		}
+		return models, nil
+	}
+	minimax.testModel = func(channel model.ModelChannel, modelName string) (string, error) {
+		if IsMiniMaxOfficialImageChannel(channel, modelName) {
+			return "MiniMax 官方图片模型配置格式已通过，请在图片创作台验证实际生成。", nil
+		}
+		if IsMiniMaxMetasoImageChannel(channel, modelName) {
+			return "请在图片创作台测试秘塔 H3 Image。", nil
+		}
 		if IsMiniMaxTTSModelName(modelName) {
 			return "MiniMax TTS 模型配置格式已通过。后台不会执行付费语音生成，请在画布中验证实际生成。", nil
 		}
