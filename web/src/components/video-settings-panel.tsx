@@ -11,7 +11,7 @@ import { boolConfig, isSeedanceFastOrMiniModel, isSeedanceVideoModel, normalizeS
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { COGVIDEOX3_DURATIONS, isAgnesVideoV25Model, isCogVideoX3Model, modelKey, SEEDANCE_25_FLASH, supportsVideoAudioGeneration, videoDurationOptionsForModel } from "@/lib/video-model-capabilities";
 import { grokVideoModeOptions, isAPIMartKlingV26Config, isAPIMartKlingV3Config, isKIEGrokVideoModel, isKIEKlingV3Config, klingV26DurationOptions, klingV26ModeOptions, klingV26RatioLabels, klingV26RatioOptions, klingV3DurationOptions, klingV3ModeOptions, normalizeKlingV26Ratio } from "@/services/api/protocols/kling-models";
-import { type AiConfig } from "@/stores/use-config-store";
+import { channelProtocolForConfig, type AiConfig } from "@/stores/use-config-store";
 
 export { isAPIMartKlingV26Config, isAPIMartKlingV3Config, isAPIMartKlingMotionControlConfig, isKIEKlingV3Config, kieKlingOmniVariant, isKIEKlingMotionControlConfig, isKIEGrokVideoModel } from "@/services/api/protocols/kling-models";
 
@@ -75,9 +75,11 @@ export function VideoSettingsPanel({ config, modelName, onConfigChange, theme, s
     const durationRule = getAutoDLCapabilities(workflow)?.duration;
     const durationOptions = autodl && durationRule
         ? durationRange(Math.ceil(durationRule.min ?? 1), Math.floor(durationRule.max ?? 15))
-        : isMiniMaxH3Config(config, model)
-            ? durationRange(4, 15)
-            : isAgnesVideoV25Model(model)
+        : channelProtocolForConfig({ ...config, model, videoModel: model }) === "ucloud"
+            ? durationRange(4, 30)
+            : isMiniMaxH3Config(config, model)
+                ? durationRange(4, 15)
+                : isAgnesVideoV25Model(model)
                 ? durationRange(4, 12)
                 : cogVideoX3
                     ? COGVIDEOX3_DURATIONS.map(Number)

@@ -11,6 +11,7 @@ import { deleteCanvasProjects, stopCanvasTask } from "@/services/api/canvas-task
 import { createCanvasImageTask, pollCanvasImageTaskStatus, requestImageQuestion, type CanvasImageTask } from "@/services/api/image";
 import { createCanvasAudioTask, pollCanvasAudioTaskStatus, type CanvasAudioTask } from "@/services/api/audio";
 import { createVideoGenerationTask, pollVideoGenerationTaskStatus, VIDEO_POLL_INTERVAL_MS, type VideoResponse } from "@/services/api/video";
+import { isUCloudAudioConfig } from "@/services/api/ucloud";
 import { comfyOutputStorageKey, getWorkflowTask, submitWorkflowTask, workflowMediaSource, type WorkflowGenerationTask } from "@/services/api/workflow-generation";
 import type { WorkflowRef } from "@/lib/workflow-channel";
 import { channelProtocolForConfig, defaultConfig, resolveModelForCapability, type AiConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
@@ -1434,6 +1435,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 "glmTtsVoice", "glmTtsFormat", "glmTtsSpeed",
                 "mimoTtsVoice", "mimoTtsFormat", "mimoVoiceDesignPrompt", "geminiTtsVoice",
                 "miniMaxTtsVoice", "miniMaxTtsFormat", "miniMaxTtsSpeed",
+                "ucloudTtsVoice", "ucloudTtsLanguage", "ucloudTtsSpeed",
             ] as const satisfies readonly (keyof CanvasNodeMetadata)[];
             configMetadata = {
                 ...Object.fromEntries(keys.map((key) => [key, metadata[key]])),
@@ -5719,20 +5721,29 @@ function buildAudioGenerationMetadata(config: AiConfig, sourceMetadata?: CanvasN
             miniMaxTtsFormat: config.miniMaxTtsFormat,
             miniMaxTtsSpeed: config.miniMaxTtsSpeed,
         } : {}),
+        ...(isUCloudAudioConfig(config, config.model) ? {
+            ucloudTtsVoice: config.ucloudTtsVoice,
+            ucloudTtsLanguage: config.ucloudTtsLanguage,
+            ucloudTtsSpeed: config.ucloudTtsSpeed,
+        } : {}),
         mimoVoiceCloneAudioNodeId: sourceMetadata?.mimoVoiceCloneAudioNodeId,
         referenceAudioNodeId: sourceMetadata?.referenceAudioNodeId,
     };
 }
 
 function selectAudioReference(config: AiConfig, metadata: CanvasNodeMetadata | undefined, references: ReferenceAudio[]) {
-    const autodl = isAutoDLConfig(config, config.model || config.audioModel);
-    if (!autodl && !isMimoVoiceCloneModel(config.model || config.audioModel)) return undefined;
-    const selectedId = (autodl ? metadata?.referenceAudioNodeId : metadata?.mimoVoiceCloneAudioNodeId) || "";
+    const model = config.model || config.audioModel;
+    const autodl = isAutoDLConfig(config, model);
+    const ucloud = isUCloudAudioConfig(config, model);
+    if (!autodl && !ucloud && !isMimoVoiceCloneModel(model)) return undefined;
+    const selectedId = autodl || ucloud ? metadata?.referenceAudioNodeId : metadata?.mimoVoiceCloneAudioNodeId;
+    if (ucloud && selectedId === "") return undefined;
     if (selectedId) {
         const selected = references.find((item) => item.id === selectedId);
         if (selected) return selected;
     }
     if (references.length === 1) return references[0];
+    if (ucloud) return undefined;
     if (!references.length) throw new Error("请连接参考音频节点");
     throw new Error("已连接多个音频节点，请在音频设置中选择参考音频");
 }
@@ -6374,6 +6385,9 @@ function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | undefine
         miniMaxTtsVoice: node?.metadata?.miniMaxTtsVoice || config.miniMaxTtsVoice || defaultConfig.miniMaxTtsVoice,
         miniMaxTtsFormat: node?.metadata?.miniMaxTtsFormat || config.miniMaxTtsFormat || defaultConfig.miniMaxTtsFormat,
         miniMaxTtsSpeed: node?.metadata?.miniMaxTtsSpeed || config.miniMaxTtsSpeed || defaultConfig.miniMaxTtsSpeed,
+        ucloudTtsVoice: node?.metadata?.ucloudTtsVoice || config.ucloudTtsVoice || defaultConfig.ucloudTtsVoice,
+        ucloudTtsLanguage: node?.metadata?.ucloudTtsLanguage || config.ucloudTtsLanguage || defaultConfig.ucloudTtsLanguage,
+        ucloudTtsSpeed: node?.metadata?.ucloudTtsSpeed || config.ucloudTtsSpeed || defaultConfig.ucloudTtsSpeed,
         count: String(node?.metadata?.count || (mode === "image" ? config.canvasImageCount || config.count : config.count) || defaultConfig.count),
     };
 }

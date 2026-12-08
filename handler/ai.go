@@ -93,7 +93,11 @@ func AITTSVoices(w http.ResponseWriter, r *http.Request) {
 		Fail(w, "缺少模型名称")
 		return
 	}
-	proxyAIGetRequest(w, r, "/tts/voices?model="+url.QueryEscape(modelName))
+	path := "/tts/voices?model=" + url.QueryEscape(modelName)
+	if kind := strings.TrimSpace(r.URL.Query().Get("kind")); kind != "" {
+		path += "&kind=" + url.QueryEscape(kind)
+	}
+	proxyAIGetRequest(w, r, path)
 }
 
 func proxyAIGetRequest(w http.ResponseWriter, r *http.Request, path string) {
@@ -203,6 +207,20 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 	service.SetModelChannelAuthHeader(request, channel)
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
+	}
+	if service.IsUCloudChannel(channel) && (path == "/images/generations" || path == "/images/edits") {
+		if err := service.PrepareUCloudImageRequest(request, channel); err != nil {
+			log.Printf("AI proxy prepare UCloud image failed: model=%s err=%v", modelName, err)
+			Fail(w, err.Error())
+			return
+		}
+	}
+	if service.IsUCloudChannel(channel) && path == "/audio/speech" {
+		if err := service.PrepareUCloudAudioRequest(request, channel); err != nil {
+			log.Printf("AI proxy prepare UCloud audio failed: model=%s err=%v", modelName, err)
+			Fail(w, err.Error())
+			return
+		}
 	}
 	if credits > 0 {
 		if err := service.ConsumeUserCredits(user.ID, modelName, credits, upstreamPath); err != nil {
@@ -417,6 +435,12 @@ func readUpstreamAIErrorMessage(body []byte, statusCode int) string {
 		if strings.TrimSpace(payload.Message) != "" {
 			return payload.Message
 		}
+	}
+	var textError struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &textError) == nil && strings.TrimSpace(textError.Error) != "" {
+		return textError.Error
 	}
 	if statusCode > 0 {
 		return fmt.Sprintf("AI 接口请求失败：%d", statusCode)

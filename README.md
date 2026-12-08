@@ -38,18 +38,18 @@
 <table>
   <tr>
     <td width="190" align="center">
-      <a href="https://mozhenzhen.com/go/infinite-canvas" target="_blank" rel="noopener"><img src="https://mozhenzhen.com/mzz-prototype/assets/brand-logo-full-dark.webp" width="163" alt="模真真"></a>
+      <a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas" target="_blank" rel="noopener"><img src="assets/compshare.svg" width="163" alt="优云智算"></a>
     </td>
     <td>
-      🐼 <strong>模真真｜AI 比价与验真</strong> 覆盖 2000+ 模型、35 万+ 渠道，可对比官方订阅、按量 API 和套餐价格。🛡️ 查 5000+ 中转站的用户口碑和 10 万份验真报告，识别套壳、降智。🧭 收录 1200+ 号商、2 万+ 商品，可比较成品号、代充和团队席位的价格、发货速度和售后质保。🎁 每天更新免费额度和优惠活动，另有公益站合集。查询免费，排名只看数据。👉 <a href="https://mozhenzhen.com/go/infinite-canvas">去模真真查询</a>
+      <strong>优云智算｜高性价比 H3 视频生成</strong> 优云智算提供高性价比 H3 视频生成服务，涵盖文生视频、首尾帧及全能参考。支持最长 <strong>30s 视频、4K 画质</strong>，<strong>768P 仅 0.08 元/秒</strong>。支持 API 调用、企业高并发、自助开票。🎁 通过<a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas" target="_blank" rel="noopener noreferrer">专属链接注册</a>，即可领取免费赠送额度。
     </td>
   </tr>
   <tr>
     <td width="190" align="center">
-      <a href="https://www.infistar.cc/register?aff=U7BN42KW&ref_source=link" target="_blank" rel="noopener"><img src="https://infistar.cc/header-logo.svg" width="163" alt="Infistar.cc 无限星河"></a>
+      <a href="https://mozhenzhen.com/go/infinite-canvas" target="_blank" rel="noopener"><img src="https://mozhenzhen.com/mzz-prototype/assets/brand-logo-full-dark.webp" width="163" alt="模真真"></a>
     </td>
     <td>
-      <strong>无限画布 × Infistar.cc 无限星河</strong> 一个 Key 接入 Claude、GPT、Gemini、Grok、DeepSeek 等 16 个品牌的 200+ 模型，覆盖文本、生图、视频生成和 Agent 多模态工作流。💥 官方渠道，模型可验真，低至官方价 0.1 折。⚡ 上千条冗余线路，遇故障自动切换。🏆 获 100+ 开源项目推荐，含 10 万+ Star 项目。🎁 通过<a href="https://www.infistar.cc/register?aff=U7BN42KW&ref_source=link">无限画布专属链接</a>注册即送 ¥5。
+      🐼 <strong>模真真｜AI 比价与验真</strong> 覆盖 2000+ 模型、35 万+ 渠道，可对比官方订阅、按量 API 和套餐价格。🛡️ 查 5000+ 中转站的用户口碑和 10 万份验真报告，识别套壳、降智。🧭 收录 1200+ 号商、2 万+ 商品，可比较成品号、代充和团队席位的价格、发货速度和售后质保。🎁 每天更新免费额度和优惠活动，另有公益站合集。查询免费，排名只看数据。👉 <a href="https://mozhenzhen.com/go/infinite-canvas">去模真真查询</a>
     </td>
   </tr>
   <tr>
@@ -62,10 +62,18 @@
   </tr>
   <tr>
     <td width="190" align="center">
-      <a href="https://88api.ai/sign-up?aff=25ty" target="_blank" rel="noopener"><img src="assets/88.webp" width="128" alt="88API"></a>
+      <a href="https://www.infistar.cc/register?aff=U7BN42KW&ref_source=link" target="_blank" rel="noopener"><img src="https://infistar.cc/header-logo.svg" width="163" alt="Infistar.cc 无限星河"></a>
     </td>
     <td>
-      <strong>88API｜无限画布</strong> 让各大主流模型能力结合得更紧密。 🎨 支持 <strong>GPT-Image、Gemini、Grok</strong> 等图片模型；🎬 支持 <strong>Seedance、Wan、H3、Kling、Grok</strong> 等视频模型；🎙️ 支持 <strong>Whisper、TTS</strong> 等语音能力。从文案、出图、改图，到视频生成与配音，一张画布串联完整创作链路。不只是模型聚合，更让不同模型在同一工作流中真正协同。 🎁 通过 <a href="https://88api.ai/sign-up?aff=25ty">无限画布专属链接注册</a>，即可领取赠送额度及专属优惠。
+      <strong>无限画布 × Infistar.cc 无限星河</strong> 一个 Key 接入 Claude、GPT、Gemini、Grok、DeepSeek 等 16 个品牌的 200+ 模型，覆盖文本、生图、视频生成和 Agent 多模态工作流。💥 官方渠道，模型可验真，低至官方价 0.1 折。⚡ 上千条冗余线路，遇故障自动切换。🏆 获 100+ 开源项目推荐，含 10 万+ Star 项目。🎁 通过<a href="https://www.infistar.cc/register?aff=U7BN42KW&ref_source=link">无限画布专属链接</a>注册即送 ¥5。
+    </td>
+  </tr>
+  <tr>
+    <td width="190" align="center">
+      <a href="https://88api.net/sign-up?aff=25ty" target="_blank" rel="noopener"><img src="assets/88.webp" width="128" alt="88API"></a>
+    </td>
+    <td>
+      <strong>88API｜无限画布</strong> 让各大主流模型能力结合得更紧密。 🎨 支持 <strong>GPT-Image、Gemini、Grok</strong> 等图片模型；🎬 支持 <strong>Seedance、Wan、H3、Kling、Grok</strong> 等视频模型；🎙️ 支持 <strong>Whisper、TTS</strong> 等语音能力。从文案、出图、改图，到视频生成与配音，一张画布串联完整创作链路。不只是模型聚合，更让不同模型在同一工作流中真正协同。 🎁 通过 <a href="https://88api.net/sign-up?aff=25ty">无限画布专属链接注册</a>，即可领取赠送额度及专属优惠。
     </td>
   </tr>
   <tr>

@@ -71,9 +71,10 @@ function publicReferenceURL(value?: string) {
     }
 }
 
-export async function requestDirectImages(config: AiConfig, provider: DirectAIProvider | "metaso", endpoint: "/images/generations" | "/images/edits", body: DirectRequestBody, timeoutSeconds: number, signal?: AbortSignal): Promise<DirectImageResponse> {
+export async function requestDirectImages(config: AiConfig, provider: DirectAIProvider | "metaso" | "ucloud", endpoint: "/images/generations" | "/images/edits", body: DirectRequestBody, timeoutSeconds: number, signal?: AbortSignal): Promise<DirectImageResponse> {
     const startedAt = Date.now();
     let prepared;
+    let createHeaders: Record<string, string> | undefined;
     if (provider === "metaso") {
         const channel = requireDirectChannel(config);
         const baseUrl = channel.baseUrl.trim().replace(/\/+$/, "");
@@ -81,17 +82,23 @@ export async function requestDirectImages(config: AiConfig, provider: DirectAIPr
             plan: { url: `${baseUrl}/v2/image_generation`, contentType: "application/json", protocol: undefined },
             requestBody: body, apiKey: channel.apiKey, protocol: metasoImageProtocol,
         };
+    } else if (provider === "ucloud") {
+        const { prepareUCloudDirectImage } = await import("./ucloud");
+        const ucloudPrepared = await prepareUCloudDirectImage(config, body, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
+        prepared = ucloudPrepared;
+        createHeaders = ucloudPrepared.createHeaders;
     } else {
         prepared = await prepareDirectRequest(config, provider, endpoint, body);
     }
     const { plan, requestBody, apiKey, protocol } = prepared;
-    const created = await requestDirectJSON(protocol, plan.url, apiKey, plan.contentType, requestBody, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
+    const createProtocol = createHeaders ? { ...protocol, headers: { ...protocol.headers, ...createHeaders } } : protocol;
+    const created = await requestDirectJSON(createProtocol, plan.url, apiKey, plan.contentType, requestBody, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
     const directUrls = protocol.readCreatedImageURLs?.(created) || [];
     if (directUrls.length) return directImageResponse(directUrls);
     const rawTaskId = protocol.readTaskId(created);
     if (!rawTaskId) throw new Error(protocol.readError(created) || "图片接口没有返回结果或任务 ID");
     const taskId = provider === "tokendance" ? tokenDanceTaskID(plan.protocol, rawTaskId) : rawTaskId;
-    const pollURL = provider === "metaso" ? new URL(protocol.pollPath(taskId), plan.url).href : "";
+    const pollURL = provider === "metaso" ? new URL(protocol.pollPath(taskId), plan.url).href : provider === "ucloud" ? `${plan.url}/${protocol.pollPath(taskId)}` : "";
 
     for (;;) {
         const waitMs = Math.min(DIRECT_IMAGE_POLL_INTERVAL_MS, remainingTimeoutMs(startedAt, timeoutSeconds));
@@ -128,17 +135,22 @@ export async function pollDirectVideoTask(config: AiConfig, provider: DirectAIPr
     return protocol.readVideoPoll(payload, pollId, config.model || config.videoModel);
 }
 
-export async function requestDirectAudioURL(config: AiConfig, provider: DirectAIProvider, body: DirectRequestBody, signal?: AbortSignal) {
+export async function requestDirectAudioURL(config: AiConfig, provider: DirectAIProvider | "ucloud", body: DirectRequestBody, signal?: AbortSignal) {
     const startedAt = Date.now();
     const timeoutSeconds = Number(config.timeout) || 600;
-    const { plan, requestBody, apiKey, protocol } = await prepareDirectRequest(config, provider, "/audio/speech", body);
+    const prepared = provider === "ucloud"
+        ? await (await import("./ucloud")).prepareUCloudDirectAudio(config, body, remainingTimeoutMs(startedAt, timeoutSeconds), signal)
+        : await prepareDirectRequest(config, provider, "/audio/speech", body);
+    const { plan, requestBody, apiKey, protocol } = prepared;
     if (!protocol.readAudioPoll) throw new Error("当前协议不支持异步音频");
-    const created = await requestDirectJSON(protocol, plan.url, apiKey, plan.contentType, requestBody, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
+    const createProtocol = "createHeaders" in prepared && prepared.createHeaders ? { ...protocol, headers: { ...protocol.headers, ...prepared.createHeaders } } : protocol;
+    const created = await requestDirectJSON(createProtocol, plan.url, apiKey, plan.contentType, requestBody, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
     const id = protocol.readTaskId(created);
     if (!id) throw new Error(protocol.readError(created) || "音频接口没有返回任务 ID");
+    const pollURL = provider === "ucloud" ? `${plan.url}/${protocol.pollPath(id)}` : directPollURL(config, protocol, id);
     for (;;) {
         await delay(Math.min(DIRECT_IMAGE_POLL_INTERVAL_MS, remainingTimeoutMs(startedAt, timeoutSeconds)), signal);
-        const payload = await requestDirectJSON(protocol, directPollURL(config, protocol, id), apiKey, "", undefined, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
+        const payload = await requestDirectJSON(protocol, pollURL, apiKey, "", undefined, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
         const result = protocol.readAudioPoll(payload);
         if (result.error) throw new Error(result.error);
         if (result.done && result.url) return { id, url: result.url };
@@ -364,7 +376,7 @@ function restoreDirectFormData(value: unknown) {
     return formData;
 }
 
-async function requestDirectJSON(protocol: Pick<DirectProtocolAdapter, "rawAuthorization" | "headers" | "readError">, url: string, apiKey: string, contentType: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal) {
+export async function requestDirectJSON(protocol: Pick<DirectProtocolAdapter, "rawAuthorization" | "headers" | "readError">, url: string, apiKey: string, contentType: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal) {
     const controller = new AbortController();
     const timeout = timeoutMs ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
     try {

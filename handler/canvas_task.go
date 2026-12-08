@@ -354,7 +354,7 @@ func runCanvasAudioTask(task model.CanvasAudioTask, user model.AuthUser, body []
 			AudioURL string `json:"audio_url"`
 			MimeType string `json:"mime_type"`
 		}
-		if json.Unmarshal(payload, &result) == nil && result.AudioURL != "" && (result.Provider == "parameter-translation" || (service.AutoDLModelKind(task.Model) == "audio" && result.Provider == service.ModelChannelProtocolAutoDL)) {
+		if json.Unmarshal(payload, &result) == nil && result.AudioURL != "" && (result.Provider == "parameter-translation" || result.Provider == service.ModelChannelProtocolUCloud || (service.AutoDLModelKind(task.Model) == "audio" && result.Provider == service.ModelChannelProtocolAutoDL)) {
 			task.Status, task.Progress, task.CompletedAt = "completed", 100, taskTime()
 			task.AudioURL, task.MimeType, task.ResponseBody = result.AudioURL, result.MimeType, string(payload)
 			task.Error, task.ErrorDetail = "", ""

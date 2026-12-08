@@ -364,6 +364,12 @@ func pollVideoTaskFromUpstream(ctx context.Context, task model.VideoTask) (servi
 	if err != nil {
 		return service.VideoTaskPollUpdate{}, err
 	}
+	if service.IsUCloudChannel(channel) {
+		var result map[string]any
+		if status >= http.StatusBadRequest || json.Unmarshal(payload, &result) != nil || readStringPath(result, "task.status") == "" {
+			return service.VideoTaskPollUpdate{}, errors.New(firstNonEmpty(service.UCloudError(payload), readUpstreamAIErrorMessage(payload, status)))
+		}
+	}
 	if status >= http.StatusBadRequest {
 		message := readUpstreamAIErrorMessage(payload, status)
 		if status == http.StatusTooManyRequests {

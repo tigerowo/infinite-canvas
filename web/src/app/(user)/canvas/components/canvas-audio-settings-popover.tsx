@@ -15,6 +15,7 @@ import { isGeminiConfig, isGeminiTtsModel } from "@/lib/gemini";
 import { normalizeGeminiTtsVoice } from "@/lib/gemini-tts";
 import { isMiniMaxTtsConfig, normalizeMiniMaxTtsFormat, normalizeMiniMaxTtsSpeed, normalizeMiniMaxTtsVoice } from "@/lib/minimax-tts";
 import { miniMaxTtsVoiceOptions } from "@/lib/minimax-tts-voices";
+import { isUCloudAudioConfig, normalizeUCloudTtsLanguage } from "@/services/api/ucloud";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { AiConfig } from "@/stores/use-config-store";
 import { ResourceSinglePicker, type CanvasVideoResourceOption } from "./canvas-video-settings-popover";
@@ -61,7 +62,10 @@ export function CanvasAudioSettingsPopover({ config, onConfigChange, resourceOpt
     }, [open]);
 
     const audioOptions = useMemo(() => resourceOptions.filter((item) => item.kind === "audio"), [resourceOptions]);
-    const cloneAudioNodeId = validCloneAudioNodeId(isAutoDLConfig(config) ? metadata?.referenceAudioNodeId : metadata?.mimoVoiceCloneAudioNodeId, audioOptions);
+    const ucloud = isUCloudAudioConfig(config);
+    const cloneAudioNodeId = ucloud
+        ? (metadata?.referenceAudioNodeId === "" ? "" : validCloneAudioNodeId(metadata?.referenceAudioNodeId, audioOptions))
+        : validCloneAudioNodeId(isAutoDLConfig(config) ? metadata?.referenceAudioNodeId : metadata?.mimoVoiceCloneAudioNodeId, audioOptions);
     const panel = open && buttonRect ? <AudioSettingsPortal buttonRect={buttonRect} panelRef={panelRef} placement={placement} theme={theme} config={config} onConfigChange={onConfigChange} audioOptions={audioOptions} cloneAudioNodeId={cloneAudioNodeId} onMetadataChange={onMetadataChange} /> : null;
 
     return (
@@ -98,20 +102,21 @@ function AudioSettingsPortal({ buttonRect, panelRef, placement, theme, config, o
         color: theme.node.text,
     } as const;
     const model = config.model || config.audioModel || "";
+    const ucloud = isUCloudAudioConfig(config, model);
 
     return createPortal(
         <div ref={panelRef} className="canvas-image-settings-popover" style={style} onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
             <div className="space-y-4">
                 <div className="text-lg font-semibold">音频设置</div>
-                {isMimoVoiceCloneModel(model) || isAutoDLConfig(config, model) ? (
+                {isMimoVoiceCloneModel(model) || isAutoDLConfig(config, model) || ucloud ? (
                     <ResourceSinglePicker
                         label="参考音频"
                         value={cloneAudioNodeId}
                         options={audioOptions}
-                        placeholder="请选择音频节点"
+                        placeholder={ucloud ? "不指定（使用音色）" : "请选择音频节点"}
                         emptyText={audioOptions.length ? "请选择已连接音频" : "暂无已连接音频节点"}
                         theme={theme}
-                        onChange={(value) => onMetadataChange?.(isAutoDLConfig(config, model) ? { referenceAudioNodeId: value || undefined } : { mimoVoiceCloneAudioNodeId: value || undefined })}
+                        onChange={(value) => onMetadataChange?.(ucloud ? { referenceAudioNodeId: value } : isAutoDLConfig(config, model) ? { referenceAudioNodeId: value || undefined } : { mimoVoiceCloneAudioNodeId: value || undefined })}
                     />
                 ) : null}
                 <AudioSettingsPanel config={config} onConfigChange={onConfigChange} theme={theme} showTitle={false} className="space-y-4" />
@@ -128,6 +133,10 @@ function validCloneAudioNodeId(value: string | undefined, options: CanvasVideoRe
 
 function audioSettingsSummary(config: AiConfig, cloneAudioNodeId: string, audioOptions: CanvasVideoResourceOption[]) {
     const model = config.model || config.audioModel || "";
+    if (isUCloudAudioConfig(config, model)) {
+        const source = cloneAudioNodeId ? audioOptions.find((item) => item.nodeId === cloneAudioNodeId)?.label || "参考音频" : "音色";
+        return `${source} · ${normalizeUCloudTtsLanguage(config.ucloudTtsLanguage, model)} · ${normalizeGlmTtsSpeed(config.ucloudTtsSpeed)}x`;
+    }
     if (isGeminiTtsModel(model) && isGeminiConfig(config, model)) return normalizeGeminiTtsVoice(config.geminiTtsVoice);
     if (isMiniMaxTtsConfig(config, model)) {
         const voice = normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice);

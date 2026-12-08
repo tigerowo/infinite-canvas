@@ -16,6 +16,7 @@ import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, localCh
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceAudio } from "@/types/media";
 import { tokenDanceGatewayURL } from "./protocols/tokendance";
+import { createUCloudAudioBody, isUCloudAudioConfig } from "./ucloud";
 
 export type CanvasAudioTask = {
     id: string;
@@ -204,9 +205,10 @@ export async function createCanvasAudioTask(config: AiConfig, prompt: string, op
 	if (!translation || !translation.accountProxy) {
     if (!translation) assertAudioConfig(config, model);
 
-    if (!translation && !usesAccountProxy(config) && isAutoDLConfig(config, model)) {
+    const directProvider = !translation && !usesAccountProxy(config) ? (isAutoDLConfig(config, model) ? "autodl" : isUCloudAudioConfig(config, model) ? "ucloud" : null) : null;
+    if (directProvider) {
         const body = await buildAudioSpeechRequest(config, model, prompt, referenceAudio);
-        const result = await (await import("./direct-ai")).requestDirectAudioURL({ ...config, model }, "autodl", body, options.signal);
+        const result = await (await import("./direct-ai")).requestDirectAudioURL({ ...config, model, audioModel: model }, directProvider, body, options.signal);
         return syncGeneratedAudio({ id: options.clientTaskId || result.id, status: "completed", progress: 100, url: result.url, audio_url: result.url, mimeType: "audio/wav" }, result.id);
     }
     if (!usesAccountProxy(config) || isGeminiTtsModel(model) && isGeminiConfig(config, model)) {
@@ -310,6 +312,9 @@ async function buildAudioSpeechRequest(config: AiConfig, model: string, prompt: 
         const { autoDLReferenceURL } = await import("./direct-ai");
         return { model, input: prompt, reference_audio: await autoDLReferenceURL(referenceAudio) };
     }
+    if (isUCloudAudioConfig(config, model)) {
+        return createUCloudAudioBody({ ...config, model, audioModel: model }, model, prompt, referenceAudio);
+    }
     if (isGeminiTtsModel(model) && isGeminiConfig(config, model)) {
         if (referenceAudio) throw new Error("Gemini TTS 不支持参考音频");
         return { model, ...buildGeminiTtsRequest(config, prompt) };
@@ -369,6 +374,7 @@ async function buildAudioSpeechRequest(config: AiConfig, model: string, prompt: 
 }
 
 function audioResponseFormat(config: AiConfig, model: string) {
+    if (isUCloudAudioConfig(config, model)) return "wav";
     if (isGeminiTtsModel(model) && isGeminiConfig(config, model)) return "wav";
     if (isMiniMaxTtsConfig(config, model)) return normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat);
     if (isGlmTtsModel(model)) return normalizeGlmTtsFormat(config.glmTtsFormat);
@@ -473,12 +479,12 @@ function decodeMiMoAudio(payload: MiMoAudioResponse, format: string) {
 function assertAudioConfig(config: AiConfig, model: string) {
     if (!model) throw new Error("请先配置音频模型");
     if (config.channelMode !== "local") return;
-    if (!isMimoTtsModel(model) && !isGeminiConfig(config, model) && !isAutoDLConfig(config, model)) {
+    if (!isMimoTtsModel(model) && !isGeminiConfig(config, model) && !isAutoDLConfig(config, model) && !isUCloudAudioConfig(config, model)) {
         if (!config.baseUrl.trim()) throw new Error("请先配置 Base URL");
         if (!config.apiKey.trim()) throw new Error("请先配置 API Key");
         return;
     }
-    const channel = localChannelForActiveModel(config);
+    const channel = localChannelForActiveModel({ ...config, model, audioModel: model });
     if (!(channel?.baseUrl || config.baseUrl).trim()) throw new Error("请先配置 Base URL");
     if (!(channel?.apiKey || config.apiKey).trim()) throw new Error("请先配置 API Key");
 }

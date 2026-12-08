@@ -762,7 +762,7 @@ async function requestImageGenerationSingle(
     }
 
     const directProvider = !usesAccountProxy(config)
-        ? (preparedRequest ? (preparedRequest.metaso ? "metaso" : null) : directAIProviderForConfig(config))
+        ? (preparedRequest ? (channelProtocolForConfig(config) === "ucloud" ? "ucloud" : preparedRequest.metaso ? "metaso" : null) : directAIProviderForConfig(config))
         : null;
     if (directProvider) {
         const { requestDirectImages } = await import("@/services/api/direct-ai");
@@ -1038,6 +1038,13 @@ async function requestImages(config: AiConfig & { seedIndex?: number; seedCount?
     assertImageReferencesSupported(config.model, references);
     if (config.imageOutputFormat === "gif" || config.imageOutputFormat === "svg") config = { ...config, streamImages: "" };
     const params = { ...createImageRequestParams(config), signal };
+    const ucloud = channelProtocolForConfig(config) === "ucloud";
+    if (ucloud && params.n === 1) {
+        const { createUCloudImageBody } = await import("./ucloud");
+        const endpoint = references.length ? "/images/edits" : "/images/generations";
+        const body = await createUCloudImageBody(config, withPromptGuard(config, withSystemPrompt(config, prompt)), references, MINIMAX_IMAGE_AREAS[params.quality] || "1K");
+        return requestImageGenerationSingle(config, prompt, params, { endpoint, body, metaso: false });
+    }
     const miniMax = miniMaxImageProvider(config);
     const metaso = miniMax === "metaso";
     if (miniMax && params.n <= (metaso ? 1 : 10)) {
@@ -1045,8 +1052,8 @@ async function requestImages(config: AiConfig & { seedIndex?: number; seedCount?
         const body = await createMiniMaxImageBody(config, prompt, references, params, metaso);
         return requestImageGenerationSingle(config, prompt, params, { endpoint, body, metaso });
     }
-    const inputImageDataUrls = !miniMax && references.length ? await Promise.all(references.map((image) => imageToDataUrl(image))) : [];
-    const useConcurrentSingleRequests = miniMax || isGeminiConfig(config) || config.apiMode === "responses" || config.apiMode === "chat" || config.codexCli || config.streamImages || isZhipuImageModel(config.model);
+    const inputImageDataUrls = !ucloud && !miniMax && references.length ? await Promise.all(references.map((image) => imageToDataUrl(image))) : [];
+    const useConcurrentSingleRequests = ucloud || miniMax || isGeminiConfig(config) || config.apiMode === "responses" || config.apiMode === "chat" || config.codexCli || config.streamImages || isZhipuImageModel(config.model);
     if (params.n > 1 && useConcurrentSingleRequests) {
         const results = await Promise.allSettled(Array.from({ length: params.n }, () => requestImages({ ...config, count: "1" }, prompt, references, signal)));
         const images = results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
@@ -1177,6 +1184,11 @@ async function createCanvasImageTaskRequest(config: AiConfig & { seedIndex?: num
     const tokenHeaders = { ...aiHeaders(config), ...taskChannelHeader };
     const jsonHeaders = { ...aiHeaders(config, "application/json"), ...taskChannelHeader };
     const meta = { nodeId: options.nodeId || "", source: options.source || "canvas", sourceId: options.sourceId || "", clientTaskId: options.clientTaskId || "", prompt, channelId: taskChannelId };
+    if (channelProtocolForConfig(config) === "ucloud") {
+        const { createUCloudImageBody } = await import("./ucloud");
+        const body = await createUCloudImageBody(config, withPromptGuard(config, withSystemPrompt(config, prompt)), references, MINIMAX_IMAGE_AREAS[params.quality] || "1K");
+        return { method: "POST", headers: jsonHeaders, body: JSON.stringify({ endpoint: references.length ? "/images/edits" : "/images/generations", ...meta, request: body }) };
+    }
     const miniMax = miniMaxImageProvider(config);
     if (miniMax) {
         const endpoint = references.length ? "/images/edits" : "/images/generations";
@@ -1348,6 +1360,7 @@ export async function requestImageQuestion(config: AiConfig, messages: ChatCompl
 export async function fetchImageModels(config: AiConfig) {
     if (config.channelMode === "remote") return config.models;
     const channel = localChannelForActiveModel(config);
+    if (channel?.protocol === "ucloud") return ["MiniMax-H3", "minimax-h3-lite", "Qwen-Image-2.1", "MiniMax-H3-Image", "indextts2.5", "indextts2"];
     if (channel?.protocol === "gemini") return fetchGeminiModels(channel.baseUrl, channel.apiKey);
     if (channel?.protocol === "autodl") return (await fetchAutoDLWorkflows(channel.baseUrl)).map((workflow) => workflow.uuid);
     if (isMiniMaxChannel(channel)) {

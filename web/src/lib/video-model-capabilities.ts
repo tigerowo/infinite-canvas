@@ -57,6 +57,7 @@ export function supportsVideoFrameReferences(modelName: string, protocol = "") {
         model === "kling-v2-5-turbo-image-to-video-pro" ||
         model === "minimax-h3-image-to-video" ||
         model === "minimax-h3" ||
+        model === "minimax-h3-lite" ||
         (model.includes("seedance-2-5") || model.includes("seedance2-5") || model.includes("sd2")) ||
         (model.includes("seedance-2-0") || model.includes("seedance2-0")) ||
         (model.includes("seedance-1-5") || model.includes("seedance1-5")) ||
