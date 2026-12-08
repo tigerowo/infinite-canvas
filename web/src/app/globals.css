@@ -3,6 +3,7 @@
 @import "shadcn/tailwind.css";
 
 @custom-variant dark (&:is(.dark *));
+@custom-variant sidebar-collapsed (&:is(.sidebar-collapsed *));
 
 @theme inline {
     --color-background: var(--background);
@@ -80,6 +81,9 @@
     --sidebar-accent-foreground: oklch(0.205 0 0);
     --sidebar-border: oklch(0.922 0 0);
     --sidebar-ring: oklch(0.708 0 0);
+}
+.sidebar-collapsed {
+    --app-sidebar-width: 4rem;
 }
 
 .dark {

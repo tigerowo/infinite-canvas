@@ -1,13 +1,13 @@
 "use client";
 
 import { ArrowRight } from "lucide-react";
-import { type ChangeEvent, useEffect, useRef, useState } from "react";
-import { App, Button, Image, Tag } from "antd";
+import { type ChangeEvent, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { App, Button, Image, Masonry, Tag } from "antd";
 import { nanoid } from "nanoid";
 import { useRouter } from "next/navigation";
 
-import { fetchPrompts, type Prompt } from "@/services/api/prompts";
-import { cn } from "@/lib/utils";
+import { usePromptList } from "@/components/prompts/use-prompt-list";
+import { ALL_PROMPTS_OPTION, type Prompt } from "@/services/api/prompts";
 import { uploadAssetMediaFile } from "@/services/file-storage";
 import { uploadImage } from "@/services/image-storage";
 import { useEffectiveConfig } from "@/stores/use-config-store";
@@ -35,6 +35,7 @@ const HOME_BANNERS: HomeBanner[] = [
     { imageUrl: "https://gcore.jsdelivr.net/gh/tigerowo/cdn-tdeh@v0.4/img/infinite-canvas/panorama.webp", videoUrl: "", linkUrl: "", alt: "5" },
     { imageUrl: "https://gcore.jsdelivr.net/gh/tigerowo/cdn-tdeh@v0.4/img/infinite-canvas/3ddirector.webp", videoUrl: "", linkUrl: "", alt: "6" },
 ];
+const MASONRY_COLUMNS = { xs: 1, sm: 2, lg: 3, xl: 4 };
 
 function toPendingAgentAsset(payload: InsertAssetPayload, label: string): PendingAgentAsset {
     const nodeId = nanoid();
@@ -50,15 +51,72 @@ function toPendingAgentAsset(payload: InsertAssetPayload, label: string): Pendin
     return { nodeId, payload, reference };
 }
 
+function HomePromptCard({ item, onOpen }: { item: Prompt; onOpen: () => void }) {
+    const imgRef = useRef<HTMLImageElement>(null);
+    const [imageState, setImageState] = useState<"loading" | "loaded" | "failed">(item.coverUrl ? "loading" : "failed");
+
+    useEffect(() => {
+        const img = imgRef.current;
+        if (img?.complete) setImageState(img.naturalWidth > 0 ? "loaded" : "failed");
+    }, [item.coverUrl]);
+
+    return (
+        <article className="group relative w-full overflow-hidden border border-stone-200 bg-stone-100 dark:border-stone-800 dark:bg-stone-900">
+            <button
+                type="button"
+                onClick={onOpen}
+                className={`block w-full cursor-pointer text-left ${imageState === "loading" ? "aspect-[3/4]" : imageState === "failed" ? "aspect-[4/3]" : ""}`}
+            >
+                {item.coverUrl && imageState !== "failed" ? (
+                    <img
+                        ref={imgRef}
+                        src={item.coverUrl}
+                        alt={item.title}
+                        loading="lazy"
+                        onLoad={() => setImageState("loaded")}
+                        onError={() => setImageState("failed")}
+                        className={`block h-auto w-full transition duration-500 group-hover:scale-[1.03] ${imageState === "loading" ? "opacity-0" : "opacity-100"}`}
+                    />
+                ) : null}
+                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/35 to-transparent p-4 text-white">
+                    <div className="mb-2 flex flex-wrap gap-1.5">
+                        {item.tags.slice(0, 2).map((tag) => (
+                            <Tag key={tag} variant="filled" className="m-0 bg-white/15 text-[11px] text-white backdrop-blur">
+                                {tag}
+                            </Tag>
+                        ))}
+                    </div>
+                    <h3 className="text-sm font-medium">{item.title}</h3>
+                    <p className="mt-1 line-clamp-2 text-xs leading-5 text-white/75">{item.prompt}</p>
+                </div>
+            </button>
+        </article>
+    );
+}
+
 export default function IndexPage() {
     const { message } = App.useApp();
     const router = useRouter();
     const effectiveConfig = useEffectiveConfig();
     const createProject = useCanvasStore((state) => state.createProject);
     const hydrated = useCanvasStore((state) => state.hydrated);
-    const [promptShowcase, setPromptShowcase] = useState<Prompt[]>([]);
+    const { query: promptsQuery, items: promptShowcase } = usePromptList({ keyword: "", tags: [], category: ALL_PROMPTS_OPTION });
+    const masonryItems = useMemo(() => promptShowcase.map((item) => ({ key: item.id, data: item })), [promptShowcase]);
+    const previewItems = useMemo(() => promptShowcase.map((item) => ({ src: item.coverUrl, alt: item.title })), [promptShowcase]);
     const [previewIndex, setPreviewIndex] = useState(0);
     const [previewOpen, setPreviewOpen] = useState(false);
+    const renderPromptCard = useCallback(
+        ({ data, index }: { data: Prompt; index: number }) => (
+            <HomePromptCard
+                item={data}
+                onOpen={() => {
+                    setPreviewIndex(index);
+                    setPreviewOpen(true);
+                }}
+            />
+        ),
+        [],
+    );
     const [prompt, setPrompt] = useState("");
     const [pendingAssets, setPendingAssets] = useState<PendingAgentAsset[]>([]);
     const [selectedSkills, setSelectedSkills] = useState<CanvasAgentSkillSelection[]>([]);
@@ -76,10 +134,15 @@ export default function IndexPage() {
     const pendingAssetCountsRef = useRef<Record<InsertAssetPayload["kind"], number>>({ text: 0, image: 0, video: 0, audio: 0 });
 
     useEffect(() => {
-        void fetchPrompts({ pageSize: 12 })
-            .then((data) => setPromptShowcase(data.items))
-            .catch((error) => message.error(error instanceof Error ? error.message : "获取提示词失败"));
-    }, [message]);
+        if (promptsQuery.isError) message.error(promptsQuery.error instanceof Error ? promptsQuery.error.message : "获取提示词失败");
+    }, [message, promptsQuery.error, promptsQuery.isError]);
+
+    const loadMorePrompts = (event: UIEvent<HTMLElement>) => {
+        const target = event.currentTarget;
+        if (promptsQuery.hasNextPage && !promptsQuery.isFetchingNextPage && target.scrollTop + target.clientHeight >= target.scrollHeight - 120) {
+            void promptsQuery.fetchNextPage();
+        }
+    };
 
     const addPendingAsset = (payload: InsertAssetPayload) => {
         const asset = toPendingAgentAsset(payload, canvasResourceLabel(payload.kind, pendingAssetCountsRef.current[payload.kind]++));
@@ -136,7 +199,7 @@ export default function IndexPage() {
     };
 
     return (
-        <main className="relative h-full overflow-x-hidden overflow-y-auto bg-background bg-[radial-gradient(#e5e7eb_1px,transparent_1px)] [background-size:16px_16px] text-stone-950 dark:bg-[radial-gradient(rgba(245,245,244,.18)_1px,transparent_1px)] dark:text-stone-100">
+        <main onScroll={loadMorePrompts} className="relative h-full overflow-x-hidden overflow-y-auto bg-background bg-[radial-gradient(#e5e7eb_1px,transparent_1px)] [background-size:16px_16px] text-stone-950 dark:bg-[radial-gradient(rgba(245,245,244,.18)_1px,transparent_1px)] dark:text-stone-100">
             <section className="relative mx-auto min-h-[calc(100vh-4rem)] max-w-7xl px-6">
                 <section className="relative flex min-h-[620px] flex-col items-center justify-center py-10 sm:py-14">
                     <HomeBannerCarousel banners={HOME_BANNERS} />
@@ -175,36 +238,18 @@ export default function IndexPage() {
                             提示词库
                         </Button>
                     </div>
-                    <div className="grid auto-rows-[210px] gap-4 md:grid-cols-4">
-                        {promptShowcase.map((item, index) => (
-                            <button
-                                key={item.id}
-                                type="button"
-                                onClick={() => {
-                                    setPreviewIndex(index);
-                                    setPreviewOpen(true);
-                                }}
-                                className={cn(
-                                    "group relative cursor-pointer overflow-hidden border border-stone-200 bg-stone-100 text-left dark:border-stone-800 dark:bg-stone-900",
-                                    index === 0 && "md:col-span-2 md:row-span-2",
-                                    index === 3 && "md:col-span-2",
-                                )}
-                            >
-                                <img src={item.coverUrl} alt={item.title} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]" />
-                                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/35 to-transparent p-4 text-white">
-                                    <div className="mb-2 flex flex-wrap gap-1.5">
-                                        {item.tags.slice(0, 2).map((tag) => (
-                                            <Tag key={tag} variant="filled" className="m-0 bg-white/15 text-[11px] text-white backdrop-blur">
-                                                {tag}
-                                            </Tag>
-                                        ))}
-                                    </div>
-                                    <h3 className="text-sm font-medium">{item.title}</h3>
-                                    <p className="mt-1 line-clamp-2 text-xs leading-5 text-white/75">{item.prompt}</p>
-                                </div>
-                            </button>
-                        ))}
-                    </div>
+                    <Masonry
+                        columns={MASONRY_COLUMNS}
+                        gutter={16}
+                        fresh
+                        items={masonryItems}
+                        itemRender={renderPromptCard}
+                    />
+                    {promptShowcase.length > 0 ? (
+                        <div className="mt-6 text-center text-xs text-stone-500 dark:text-stone-400">
+                            {promptsQuery.isFetchingNextPage ? "加载中..." : promptsQuery.hasNextPage ? "继续向下滚动加载更多" : "已经到底了"}
+                        </div>
+                    ) : null}
                 </section>
             </section>
             <AssetPickerModal
@@ -217,10 +262,7 @@ export default function IndexPage() {
                 onClose={() => setAssetPickerOpen(false)}
             />
             <Image.PreviewGroup
-                items={promptShowcase.map((item) => ({
-                    src: item.coverUrl,
-                    alt: item.title,
-                }))}
+                items={previewItems}
                 preview={{
                     open: previewOpen,
                     current: previewIndex,
