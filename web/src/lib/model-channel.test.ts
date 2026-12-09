@@ -25,14 +25,14 @@ test("built-in protocols retain all existing default URLs and API Key links", ()
         gemini: "https://generativelanguage.googleapis.com",
         grok2api: "",
         minimax: "https://metaso.cn/api/minimax",
-        apimart: "https://api.apimart.ai/v1",
+        apimart: "https://api.apimart.ai",
         runninghub: "https://www.runninghub.cn",
         comfyui: "",
         autodl: "https://autodl.art",
         ark: "https://ark.cn-beijing.volces.com/api/v3",
-        kie: "https://api.kie.ai/api/v1",
+        kie: "https://api.kie.ai/api",
         mimo: "https://api.xiaomimimo.com",
-        tokendance: "https://tokendance.space/gateway/v1",
+        tokendance: "https://tokendance.space/gateway",
     });
     assert.deepEqual(modelChannelApiKeyUrls, {
         minimax: "https://metaso.cn/minimax-h3/?s=tt",

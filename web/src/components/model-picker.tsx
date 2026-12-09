@@ -150,7 +150,7 @@ function ModelLabel({ model, label, channelName }: { model: string; label?: stri
 
 function ModelIcon({ model }: { model: string }) {
     const icon = resolveModelIcon(model);
-    return icon ? <img src={icon} alt="" className="size-4 shrink-0 dark:invert" /> : <Cpu className="size-4 shrink-0 opacity-70" />;
+    return icon ? <img src={icon} alt="" className={`size-4 shrink-0 ${icon === "/icons/openai.svg" || icon === "/icons/grok.svg" || icon === "/icons/xiaomi.svg" ? "dark:invert" : ""}`} /> : <Cpu className="size-4 shrink-0 opacity-70" />;
 }
 
 function resolveModelIcon(model: string) {
@@ -161,5 +161,11 @@ function resolveModelIcon(model: string) {
     if (name.includes("grok") || name.includes("grok")) return "/icons/grok.svg";
     if (name.includes("deepseek") || name.includes("deepseek")) return "/icons/deepseek.svg";
     if (name.includes("glm") || name.includes("glm")) return "/icons/glm.svg";
+    if (name.includes("qwen") || name.includes("wan") || name.includes("happyhorse") || name.includes("alibaba")) return "/icons/alibaba.svg";
+    if (name.includes("doubao") || name.includes("seedance") || name.includes("seedream") || name.includes("bytedance") || name.includes("sd2-5") || name.includes("sd2.5")) return "/icons/doubao.svg";
+    if (name.includes("kling")) return "/icons/kling.svg";
+    if (name.includes("minimax") || name.includes("hailuo") || name.startsWith("speech-")) return "/icons/minimax.svg";
+    if (name.includes("magi-") || name === "magi" || name.includes("sand")) return "/icons/sand.svg";
+    if (name.includes("mimo") || name.includes("xiaomi")) return "/icons/xiaomi.svg";
     return "";
 }

@@ -2,7 +2,7 @@
 
 import { ArrowRight } from "lucide-react";
 import { type ChangeEvent, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { App, Button, Image, Masonry, Tag } from "antd";
+import { App, Button, Divider, Image, Masonry, Spin, Tag } from "antd";
 import { nanoid } from "nanoid";
 import { useRouter } from "next/navigation";
 
@@ -246,8 +246,19 @@ export default function IndexPage() {
                         itemRender={renderPromptCard}
                     />
                     {promptShowcase.length > 0 ? (
-                        <div className="mt-6 text-center text-xs text-stone-500 dark:text-stone-400">
-                            {promptsQuery.isFetchingNextPage ? "加载中..." : promptsQuery.hasNextPage ? "继续向下滚动加载更多" : "已经到底了"}
+                        <div className="mt-10 text-center">
+                            {promptsQuery.isFetchingNextPage ? (
+                                <div className="inline-flex items-center gap-2.5 text-sm font-medium text-stone-700 dark:text-stone-200">
+                                    <Spin size="small" />
+                                    <span>正在加载更多提示词...</span>
+                                </div>
+                            ) : (
+                                <Divider plain style={{ margin: 0 }}>
+                                    <span className="text-sm tracking-wide text-stone-600 dark:text-stone-300">
+                                        {promptsQuery.hasNextPage ? "向下滚动加载更多" : "已展示全部提示词"}
+                                    </span>
+                                </Divider>
+                            )}
                         </div>
                     ) : null}
                 </section>

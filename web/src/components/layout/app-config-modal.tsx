@@ -1,6 +1,7 @@
 "use client";
 
 import { App, Button, Form, Input, Modal, Radio, Segmented, Select, Switch } from "antd";
+import { Check, Database, ExternalLink, HardDrive, LayoutGrid, Plus, RefreshCw, SlidersHorizontal, Sparkles, Trash2, Volume2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 
@@ -22,7 +23,7 @@ import { geminiTtsVoiceOptions, normalizeGeminiTtsVoice } from "@/lib/gemini-tts
 import { isMiniMaxTtsConfig, miniMaxTtsFormatOptions, normalizeMiniMaxTtsFormat, normalizeMiniMaxTtsSpeed, normalizeMiniMaxTtsVoice } from "@/lib/minimax-tts";
 import { miniMaxTtsVoiceOptions } from "@/lib/minimax-tts-voices";
 import { isMimoPresetTtsModel, isMimoTtsModel, isMimoVoiceCloneModel, isMimoVoiceDesignModel, mimoTtsFormatOptions, mimoTtsVoiceOptions } from "@/lib/mimo-tts";
-import { isWorkflowProtocol, modelChannelApiKeyUrls, modelChannelDefaultBaseUrls, modelChannelProtocolOptions } from "@/lib/model-channel";
+import { isWorkflowProtocol, modelChannelApiKeyUrls, modelChannelDefaultBaseUrls, modelChannelProtocolOptions, type ModelChannelProtocol } from "@/lib/model-channel";
 import { startTokenDanceOAuth } from "@/lib/tokendance-oauth";
 import type { WorkflowChannelData, WorkflowEntry } from "@/lib/workflow-channel";
 import { listWorkflowChannels, readWorkflowChannel, replaceWorkflowChannels, saveWorkflowChannel } from "@/services/workflow-channel-storage";
@@ -47,10 +48,52 @@ const modelGroups: ModelGroup[] = [
     { capability: "audio", modelKey: "audioModel", workflowKey: "audioWorkflowRef", channelKey: "audioChannelId", modelsKey: "audioModels", defaultLabel: "默认音频模型", optionsLabel: "音频模型可选项" },
 ];
 
+type ConfigSectionKey = "channels" | "models" | "audio" | "canvas" | "s3" | "webdav";
+type ProtocolFilterKey = "all" | "recommended" | "general" | "workflow";
+type PresetChannelCard = {
+    id: string;
+    name: string;
+    protocol: ModelChannelProtocol;
+    baseUrl: string;
+    apiKeyUrl?: string;
+    icon?: string;
+    invertInDark?: boolean;
+    description?: string;
+    category: Exclude<ProtocolFilterKey, "all">;
+};
+
+const presetChannelCards: PresetChannelCard[] = [
+    { id: "openai", name: "OpenAI", protocol: "openai", baseUrl: "https://api.openai.com", icon: "/icons/openai.svg", invertInDark: true, category: "general" },
+    { id: "gemini", name: "Gemini", protocol: "gemini", baseUrl: "https://generativelanguage.googleapis.com", icon: "/icons/gemini.svg", category: "general" },
+    { id: "grok2api", name: "Grok2API", protocol: "grok2api", baseUrl: "", icon: "/icons/grok.svg", invertInDark: true, category: "general" },
+    { id: "minimax", name: "MiniMax", protocol: "minimax", baseUrl: "https://api.minimax.cn", apiKeyUrl: "https://platform.minimaxi.com/user-center/basic-information/interface-key", icon: "/icons/minimax.svg", category: "recommended" },
+    { id: "ark", name: "火山方舟", protocol: "ark", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", icon: "/icons/doubao.svg", category: "recommended" },
+    { id: "mimo", name: "MiMo", protocol: "mimo", baseUrl: "https://api.xiaomimimo.com", apiKeyUrl: "https://platform.xiaomimimo.com/?ref=JFZQR2", icon: "/icons/xiaomi.svg", invertInDark: true, category: "recommended" },
+    { id: "88api", name: "88API", protocol: "88api", baseUrl: "https://88api.net", apiKeyUrl: "https://88api.net/sign-up?aff=25ty", icon: "https://gcore.jsdelivr.net/gh/tigerowo/infinite-canvas@v0.8.5/assets/88.webp", category: "recommended" },
+    { id: "ucloud", name: "UCloud", protocol: "ucloud", baseUrl: "https://cp.compshare.cn", apiKeyUrl: "https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas", icon: "https://raw.githubusercontent.com/tigerowo/infinite-canvas/main/assets/compshare.svg", description: "H3 图视频，768P 仅 0.08 元/秒", category: "recommended" },
+    { id: "metaso", name: "METASO", protocol: "minimax", baseUrl: "https://metaso.cn/api/minimax", apiKeyUrl: "https://metaso.cn/minimax-h3/?s=tt", icon: "https://gcore.jsdelivr.net/gh/tigerowo/infinite-canvas@v0.8.5/assets/metaso.png", description: "H3 图视频，768P 仅 0.09 元/秒", category: "recommended" },
+    { id: "tokendance", name: "TokenDance", protocol: "tokendance", baseUrl: "https://tokendance.space/gateway", icon: "https://tokendance.space/TokenDance%E5%93%81%E7%89%8C%E5%9B%BE%E6%A0%87-%E9%BB%91%E8%89%B2%E5%BA%95.svg", description: "稳定支持主流文图音视频模型，SD 2 mini 低至 0.09 元/秒", category: "recommended" },
+    { id: "apimart", name: "APIMart", protocol: "apimart", baseUrl: "https://api.apimart.ai", apiKeyUrl: "https://apimart.ai/register?aff=fWMrEv", category: "recommended" },
+    { id: "autodl", name: "AutoDL", protocol: "autodl", baseUrl: "https://autodl.art", category: "recommended" },
+    { id: "runninghub", name: "RunningHub", protocol: "runninghub", baseUrl: "https://www.runninghub.cn", category: "workflow" },
+    { id: "comfyui", name: "ComfyUI", protocol: "comfyui", baseUrl: "", category: "workflow" },
+    { id: "kie", name: "KIE", protocol: "kie", baseUrl: "https://api.kie.ai/api", category: "recommended" },
+];
+
+const protocolFilterOptions: Array<{ key: ProtocolFilterKey; label: string }> = [
+    { key: "all", label: "全部" },
+    { key: "recommended", label: "快捷接入" },
+    { key: "general", label: "通用协议" },
+    { key: "workflow", label: "工作流" },
+];
+
 const WorkflowChannelPane = dynamic(() => import("@/components/workflow/workflow-channel-pane").then((module) => module.WorkflowChannelPane), { ssr: false });
 
 export function AppConfigModal() {
     const { message } = App.useApp();
+    const [selectedSection, setSelectedSection] = useState<ConfigSectionKey>("channels");
+    const [activeChannelId, setActiveChannelId] = useState("");
+    const [protocolFilter, setProtocolFilter] = useState<ProtocolFilterKey>("all");
     const [loadingModels, setLoadingModels] = useState(false);
     const [savingConfig, setSavingConfig] = useState(false);
     const [modelSelectChannelId, setModelSelectChannelId] = useState("");
@@ -90,7 +133,23 @@ export function AppConfigModal() {
     const miniMaxTts = isMiniMaxTtsConfig(audioConfig, config.audioModel);
     const officialMiniMaxTts = miniMaxTts && channelProtocolForConfig(audioConfig) === "minimax";
     const ucloudTts = isUCloudAudioConfig(audioConfig, config.audioModel);
-    const modelSelectChannel = normalizeLocalChannels(config).find((channel) => channel.id === modelSelectChannelId);
+    const localChannels = normalizeLocalChannels(config);
+    const activeChannel = localChannels.find((channel) => channel.id === activeChannelId) || localChannels[0];
+    const modelSelectChannel = localChannels.find((channel) => channel.id === modelSelectChannelId);
+    const visibleSections = [
+        ...(effectiveMode === "local" ? [{ key: "channels" as const, label: "模型渠道", icon: SlidersHorizontal, activeDot: false }] : []),
+        { key: "models" as const, label: "默认模型", icon: Sparkles, activeDot: false },
+        { key: "audio" as const, label: "音频设置", icon: Volume2, activeDot: false },
+        { key: "canvas" as const, label: "画布与生成", icon: LayoutGrid, activeDot: false },
+        ...(canUseUserStorageProvider ? [
+            { key: "s3" as const, label: "S3 / R2", icon: Database, activeDot: userStorage.enabled },
+            { key: "webdav" as const, label: "WebDAV", icon: HardDrive, activeDot: userWebDAVStorage.enabled },
+        ] : []),
+    ];
+    const activeSection = visibleSections.some((section) => section.key === selectedSection) ? selectedSection : visibleSections[0].key;
+    const filteredPresets = protocolFilter === "all" ? presetChannelCards : presetChannelCards.filter((preset) => preset.category === protocolFilter);
+    const activeBaseUrl = activeChannel?.baseUrl.trim().replace(/\/+$/, "") || "";
+    const activeApiKeyUrl = presetChannelCards.find((preset) => preset.protocol === activeChannel?.protocol && preset.baseUrl && preset.baseUrl === activeBaseUrl)?.apiKeyUrl || (activeChannel ? modelChannelApiKeyUrls[activeChannel.protocol] : undefined);
 
     useEffect(() => {
         setParameterTranslation(undefined);
@@ -299,11 +358,15 @@ export function AppConfigModal() {
     };
 
     const addLocalChannel = () => {
-        updateLocalChannels([...normalizeLocalChannels(config), { id: "local-" + Date.now(), protocol: "openai", name: "新渠道", baseUrl: modelChannelDefaultBaseUrls.openai, apiKey: "", models: [] }]);
+        const id = "local-" + Date.now();
+        updateLocalChannels([...normalizeLocalChannels(config), { id, protocol: "openai", name: "新渠道", baseUrl: modelChannelDefaultBaseUrls.openai, apiKey: "", models: [] }]);
+        setActiveChannelId(id);
     };
 
     const removeLocalChannel = (id: string) => {
-        updateLocalChannels(normalizeLocalChannels(config).filter((channel) => channel.id !== id));
+        const next = normalizeLocalChannels(config).filter((channel) => channel.id !== id);
+        updateLocalChannels(next);
+        if (activeChannelId === id) setActiveChannelId(next[0]?.id || "");
         void useChannelTranslationStore.getState().save(user?.id || "guest", id, "").catch((error) => message.error(error instanceof Error ? error.message : "删除传参配置失败"));
     };
 
@@ -428,260 +491,532 @@ export function AppConfigModal() {
     return (
         <>
             <Modal
-            title={
-                <div>
-                    <div className="text-lg font-semibold">配置与用户偏好</div>
-                    <div className="mt-1 text-xs font-normal text-stone-500">模型、渠道和画布默认行为</div>
-                </div>
-            }
-            open={isConfigOpen}
-            width={960}
-            centered
-            onCancel={() => setConfigDialogOpen(false)}
-            styles={{ body: { maxHeight: "72vh", overflowY: "auto", paddingRight: 18 } }}
-            footer={
-                <Button type="primary" loading={savingConfig} onClick={() => void finishConfig()}>
-                    完成
-                </Button>
-            }
-        >
-            <div className="pt-1">
-                <Form layout="vertical" requiredMark={false}>
-                    {allowCustomChannel && canUseRemoteChannel ? (
-                        <Form.Item label="渠道模式" className="mb-5">
+                title={
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span className="text-base font-semibold">模型与设置</span>
+                        {allowCustomChannel && canUseRemoteChannel ? (
                             <Segmented
-                                block
-                                size="middle"
+                                size="small"
                                 value={effectiveMode}
-                                onChange={(value) => updateConfig("channelMode", value as AiConfig["channelMode"])}
+                                onChange={(value) => {
+                                    const mode = value as AiConfig["channelMode"];
+                                    updateConfig("channelMode", mode);
+                                    setSelectedSection(mode === "local" ? "channels" : "models");
+                                }}
                                 options={[
                                     { label: "本地直连", value: "local" },
                                     { label: "云端渠道", value: "remote" },
                                 ]}
                             />
-                        </Form.Item>
-                    ) : null}
-                    {effectiveMode === "local" ? (
-                        <>
-                            <div className="mb-5 space-y-3 rounded-lg border border-stone-200 p-3 dark:border-stone-800">
-                                <div className="flex items-center justify-between gap-3">
-                                    <div>
-                                        <div className="text-sm font-medium">本地模型渠道</div>
-                                        <div className="mt-1 text-xs text-stone-500">可为生图、视频、文本、音频分别选择不同渠道的模型。</div>
+                        ) : null}
+                    </div>
+                }
+                open={isConfigOpen}
+                width={1080}
+                centered
+                onCancel={() => setConfigDialogOpen(false)}
+                styles={{
+                    container: { padding: 0, overflow: "hidden" },
+                    header: { margin: 0, padding: "14px 52px 14px 24px", borderBottom: "1px solid var(--ant-color-border-secondary)" },
+                    body: { padding: 0 },
+                    footer: { margin: 0, padding: "12px 24px", borderTop: "1px solid var(--ant-color-border-secondary)" },
+                }}
+                footer={
+                    <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs text-stone-500 dark:text-stone-400">
+                            {effectiveMode === "local"
+                                ? `本地直连 · ${localChannels.length} 个渠道 · 共 ${config.models.length} 个模型`
+                                : `云端渠道 · 当前可用 ${modelChannel?.availableModels.length || 0} 个模型`}
+                        </span>
+                        <Button type="primary" loading={savingConfig} onClick={() => void finishConfig()}>
+                            完成
+                        </Button>
+                    </div>
+                }
+            >
+                <div className="flex h-[min(76vh,660px)] min-h-0 flex-col md:flex-row">
+                    <aside className="flex shrink-0 gap-1 overflow-x-auto border-b border-stone-200 px-3 py-2.5 md:w-44 md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:p-3 dark:border-stone-800">
+                        {visibleSections.map(({ key, label, icon: Icon, activeDot }) => {
+                            const active = activeSection === key;
+                            return (
+                                <button
+                                    key={key}
+                                    type="button"
+                                    onClick={() => setSelectedSection(key)}
+                                    className={`flex shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                                        active
+                                            ? "bg-stone-200/80 text-stone-950 dark:bg-white/[0.08] dark:text-white"
+                                            : "text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-stone-400 dark:hover:bg-white/[0.04] dark:hover:text-white"
+                                    }`}
+                                >
+                                    <Icon className="size-4 shrink-0" />
+                                    <span className="whitespace-nowrap">{label}</span>
+                                    {activeDot ? <span className="ml-auto size-1.5 shrink-0 rounded-full bg-emerald-500" /> : null}
+                                </button>
+                            );
+                        })}
+                    </aside>
+
+                    <div className="thin-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto p-5 md:p-6">
+                        <Form layout="vertical" requiredMark={false}>
+                            {activeSection === "channels" && activeChannel ? (
+                                <div className="space-y-5">
+                                    <div className="flex items-center gap-2">
+                                        <div
+                                            onWheel={(event) => {
+                                                if (event.deltaY && event.currentTarget.scrollWidth > event.currentTarget.clientWidth) {
+                                                    event.preventDefault();
+                                                    event.currentTarget.scrollLeft += event.deltaY;
+                                                }
+                                            }}
+                                            className="thin-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5"
+                                        >
+                                            {localChannels.map((channel) => {
+                                                const selected = channel.id === activeChannel.id;
+                                                const workflow = isWorkflowProtocol(channel.protocol);
+                                                const ready = workflow ? Boolean(channel.workflowSummaries?.length) : Boolean(channel.baseUrl.trim() && channel.apiKey.trim());
+                                                const countLabel = workflow ? `${channel.workflowSummaries?.length || 0} 工作流` : `${channel.models.length} 模型`;
+                                                return (
+                                                    <button
+                                                        key={channel.id}
+                                                        type="button"
+                                                        onClick={() => setActiveChannelId(channel.id)}
+                                                        className={`inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-sm transition-colors ${
+                                                            selected
+                                                                ? "border-stone-900 bg-stone-100 text-stone-950 dark:border-stone-300 dark:bg-stone-800 dark:text-stone-50"
+                                                                : "border-stone-300/80 bg-transparent text-stone-700 hover:border-stone-400 hover:bg-stone-50 dark:border-stone-700/80 dark:text-stone-300 dark:hover:border-stone-500 dark:hover:bg-stone-900"
+                                                        }`}
+                                                    >
+                                                        <span className={`size-1.5 shrink-0 rounded-full ${ready ? "bg-emerald-500" : "bg-stone-400/70"}`} />
+                                                        <span className="max-w-36 truncate font-medium">{channel.name || "未命名渠道"}</span>
+                                                        <span className="text-xs text-stone-500 dark:text-stone-400">{countLabel}</span>
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-2">
+                                            <Button size="small" icon={<Plus className="size-3.5" />} onClick={addLocalChannel}>
+                                                新增渠道
+                                            </Button>
+                                            <Button size="small" icon={<RefreshCw className="size-3.5" />} loading={loadingModels} onClick={() => void refreshModels()}>
+                                                拉取全部渠道
+                                            </Button>
+                                        </div>
                                     </div>
-                                    <Button size="small" onClick={addLocalChannel}>
-                                        新增渠道
-                                    </Button>
-                                </div>
-                                {normalizeLocalChannels(config).map((channel, index) => (
-                                    <div key={channel.id} className="space-y-2 rounded-md bg-stone-50 p-2 dark:bg-stone-900">
-                                        <div className="grid gap-2 md:grid-cols-[130px_150px_minmax(0,1fr)_minmax(0,1fr)_auto]">
-                                            <Input value={channel.name} placeholder="渠道名称" onChange={(event) => patchLocalChannel(channel.id, { name: event.target.value })} />
-                                            <Select
-                                                value={channel.protocol}
-                                                options={modelChannelProtocolOptions}
-                                                onChange={(protocol: LocalModelChannel["protocol"]) => patchLocalChannel(channel.id, { protocol, baseUrl: modelChannelDefaultBaseUrls[protocol] })}
-                                            />
-                                            {isWorkflowProtocol(channel.protocol) ? <div className="flex h-8 items-center justify-center rounded-md border border-dashed border-[var(--ant-color-border)] px-3 text-xs text-[var(--ant-color-text-secondary)] md:col-span-2">连接信息和工作流在「选择」里配置</div> : <><Input value={channel.baseUrl} placeholder="Base URL" onChange={(event) => patchLocalChannel(channel.id, { baseUrl: event.target.value })} /><Input.Password value={channel.apiKey} placeholder="API Key" onChange={(event) => patchLocalChannel(channel.id, { apiKey: event.target.value })} /></>}
-                                            <div className="relative flex flex-wrap gap-2 md:flex-nowrap">
-                                                <Button size="small" onClick={() => openLocalModelSelector(channel)}>
-                                                    选择
-                                                </Button>
-                                                <Button size="small" danger disabled={index === 0 && normalizeLocalChannels(config).length === 1} onClick={() => removeLocalChannel(channel.id)}>
-                                                    删除
-                                                </Button>
-                                                {channel.protocol === "tokendance" || modelChannelApiKeyUrls[channel.protocol] ? (
-                                                    <div className="w-full md:absolute md:left-0 md:top-8">
-                                                        <Button
-                                                            block
-                                                            type="primary"
-                                                            size="small"
-                                                            href={channel.protocol === "tokendance" ? undefined : modelChannelApiKeyUrls[channel.protocol]}
-                                                            target={channel.protocol === "tokendance" ? undefined : "_blank"}
-                                                            onClick={channel.protocol === "tokendance" ? () => void loginTokenDance(channel.id) : undefined}
-                                                        >
-                                                            {channel.protocol === "tokendance" ? "登录" : "获取 API Key"}
+
+                                    <div className="space-y-4 rounded-xl border border-stone-200 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-900/40">
+                                        <div className={`grid gap-3 ${isWorkflowProtocol(activeChannel.protocol) ? "md:grid-cols-2" : "md:grid-cols-[minmax(0,1fr)_170px_minmax(0,1.4fr)]"}`}>
+                                            <Form.Item label="渠道名称" style={{ marginBottom: 0 }}>
+                                                <Input value={activeChannel.name} placeholder="例如：88API、Gemini" onChange={(event) => patchLocalChannel(activeChannel.id, { name: event.target.value })} />
+                                            </Form.Item>
+                                            <Form.Item label="协议类型" style={{ marginBottom: 0 }}>
+                                                <Select
+                                                    value={activeChannel.protocol}
+                                                    options={modelChannelProtocolOptions}
+                                                    onChange={(protocol: LocalModelChannel["protocol"]) => patchLocalChannel(activeChannel.id, { protocol, baseUrl: modelChannelDefaultBaseUrls[protocol] })}
+                                                />
+                                            </Form.Item>
+                                            {!isWorkflowProtocol(activeChannel.protocol) ? (
+                                                <Form.Item label="服务地址 (Base URL)" style={{ marginBottom: 0 }}>
+                                                    <Input value={activeChannel.baseUrl} placeholder="https://api.example.com" onChange={(event) => patchLocalChannel(activeChannel.id, { baseUrl: event.target.value })} />
+                                                </Form.Item>
+                                            ) : null}
+                                        </div>
+                                        {isWorkflowProtocol(activeChannel.protocol) ? (
+                                            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-stone-300 px-4 py-3 dark:border-stone-700">
+                                                <div className="text-xs text-stone-500 dark:text-stone-400">
+                                                    已保存 {activeChannel.workflowSummaries?.length || 0} 条工作流，连接信息与工作流节点在配置面板中管理。
+                                                </div>
+                                                <div className="flex items-center gap-2">
+                                                    <Button type="primary" size="small" onClick={() => openLocalModelSelector(activeChannel)}>
+                                                        配置工作流
+                                                    </Button>
+                                                    <Button size="small" danger icon={<Trash2 className="size-3.5" />} disabled={localChannels.length === 1} onClick={() => removeLocalChannel(activeChannel.id)}>
+                                                        删除
+                                                    </Button>
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <>
+                                                <Form.Item label="API Key">
+                                                    <div className="flex flex-wrap items-center gap-2 md:flex-nowrap">
+                                                        <Input.Password className="min-w-0 flex-1" value={activeChannel.apiKey} placeholder="填写该渠道的 API Key" onChange={(event) => patchLocalChannel(activeChannel.id, { apiKey: event.target.value })} />
+                                                        <Button type="primary" icon={<RefreshCw className="size-3.5" />} onClick={() => openLocalModelSelector(activeChannel)}>
+                                                            拉取与选择模型
                                                         </Button>
+                                                        {activeChannel.protocol === "tokendance" ? (
+                                                            <Button onClick={() => void loginTokenDance(activeChannel.id)}>TokenDance 登录</Button>
+                                                        ) : activeApiKeyUrl ? (
+                                                            <Button icon={<ExternalLink className="size-3.5" />} href={activeApiKeyUrl} target="_blank">
+                                                                获取 Key
+                                                            </Button>
+                                                        ) : null}
+                                                        <Button danger icon={<Trash2 className="size-3.5" />} disabled={localChannels.length === 1} onClick={() => removeLocalChannel(activeChannel.id)} />
                                                     </div>
-                                                ) : null}
+                                                </Form.Item>
+                                                <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-3 text-xs text-stone-500 dark:border-stone-800 dark:text-stone-400">
+                                                    <span>已保存 {activeChannel.models.length} 个模型</span>
+                                                    {activeChannel.models.length ? (
+                                                        <>
+                                                            <span className="mx-1 opacity-40">·</span>
+                                                            {activeChannel.models.slice(0, 5).map((model) => (
+                                                                <span key={model} className="rounded bg-stone-200/70 px-1.5 py-0.5 text-[11px] text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+                                                                    {model}
+                                                                </span>
+                                                            ))}
+                                                            {activeChannel.models.length > 5 ? <span className="text-[11px]">+{activeChannel.models.length - 5}</span> : null}
+                                                        </>
+                                                    ) : (
+                                                        <span className="opacity-75">· 填写 API Key 后点击「拉取与选择模型」即可勾选和分类模型</span>
+                                                    )}
+                                                </div>
+                                            </>
+                                        )}
+                                    </div>
+
+                                    <div className="space-y-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div>
+                                                <div className="text-sm font-medium">预设渠道快捷填入</div>
+                                                <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">点击卡片直接填入上方当前渠道的名称、协议和服务地址</div>
+                                            </div>
+                                            <div className="flex flex-wrap gap-1">
+                                                {protocolFilterOptions.map((option) => (
+                                                    <button
+                                                        key={option.key}
+                                                        type="button"
+                                                        onClick={() => setProtocolFilter(option.key)}
+                                                        className={`cursor-pointer rounded-md px-2.5 py-1 text-xs transition-colors ${
+                                                            protocolFilter === option.key
+                                                                ? "bg-stone-200 font-medium text-stone-950 dark:bg-stone-800 dark:text-stone-100"
+                                                                : "text-stone-500 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-900 dark:hover:text-stone-100"
+                                                        }`}
+                                                    >
+                                                        {option.label}
+                                                    </button>
+                                                ))}
                                             </div>
                                         </div>
-                                        <div className="text-xs text-stone-500">{isWorkflowProtocol(channel.protocol) ? `已保存 ${channel.workflowSummaries?.length || 0} 条工作流` : `已保存 ${channel.models.length} 个模型`}</div>
-                                    </div>
-                                ))}
-                            </div>
-                            <div className="mb-5 flex items-center justify-between gap-3 rounded-lg border border-stone-200 px-3 py-2 dark:border-stone-800">
-                                <div className="min-w-0">
-                                    <div className="text-sm font-medium">模型列表</div>
-                                    <div className="mt-1 text-xs text-stone-500">当前已保存 {config.models.length} 个模型</div>
-                                </div>
-                                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-                                    <Button size="small" loading={loadingModels} onClick={() => void refreshModels()}>
-                                        拉取全部渠道
-                                    </Button>
-                                </div>
-                            </div>
-                        </>
-                    ) : (
-                        <div className="mb-5 rounded-lg border border-stone-200 p-3 text-sm text-stone-500 dark:border-stone-800">
-                            <div className="font-medium text-stone-900 dark:text-stone-100">云端渠道</div>
-                            <div className="mt-1">由系统后台渠道转发请求，当前可用 {modelChannel?.availableModels.length || 0} 个模型。</div>
-                        </div>
-                    )}
-                    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-                        {modelGroups.map((group) => (
-                            <Form.Item key={group.modelKey} label={group.defaultLabel} className="mb-4">
-                                <ModelPicker config={modelConfig} value={modelConfig[group.modelKey]} channelId={modelConfig[group.channelKey]} workflowRef={group.workflowKey ? modelConfig[group.workflowKey] : undefined} onWorkflowChange={group.workflowKey ? (ref) => updateConfig(group.workflowKey!, ref) : undefined} onChange={(model, channelId) => { updateConfig(group.modelKey, model); if (channelId) updateConfig(group.channelKey, channelId); }} capability={group.capability} fullWidth />
-                            </Form.Item>
-                        ))}
-                    </div>
-                    <div className="grid gap-4 md:grid-cols-4">
-                        <Form.Item label="画布默认生图张数" extra="新建画布生图和配置节点默认使用，单个节点仍可单独覆盖。" className="mb-4">
-                            <Input
-                                type="number"
-                                min={1}
-                                max={15}
-                                value={config.canvasImageCount}
-                                onChange={(event) => updateConfig("canvasImageCount", event.target.value)}
-                                onBlur={(event) => updateConfig("canvasImageCount", normalizeImageCount(event.target.value))}
-                            />
-                        </Form.Item>
-                        {geminiTts ? (
-                            <Form.Item label="默认 Gemini 音色" className="mb-4">
-                                <Select showSearch optionFilterProp="label" value={normalizeGeminiTtsVoice(config.geminiTtsVoice)} options={geminiTtsVoiceOptions} onChange={(value) => updateConfig("geminiTtsVoice", value)} />
-                            </Form.Item>
-                        ) : isMimoPresetTtsModel(config.audioModel) ? (
-                            <Form.Item label="默认 MiMo 音色" className="mb-4">
-                                <Select value={config.mimoTtsVoice} options={[...mimoTtsVoiceOptions]} onChange={(value) => updateConfig("mimoTtsVoice", value)} />
-                            </Form.Item>
-                        ) : isMimoVoiceDesignModel(config.audioModel) ? (
-                            <Form.Item label="默认音色描述" className="mb-4">
-                                <Input value={config.mimoVoiceDesignPrompt} placeholder="例如：年轻女性，声音清亮自然，有亲和力。" onChange={(event) => updateConfig("mimoVoiceDesignPrompt", event.target.value)} />
-                            </Form.Item>
-                        ) : isMimoTtsModel(config.audioModel) ? null : (
-                            <Form.Item label="默认音频声音" className="mb-4">
-                                {ucloudTts ? <UCloudTtsVoiceSelect config={audioConfig} model={config.audioModel} value={config.ucloudTtsVoice} enabled={isConfigOpen} onChange={(value) => updateConfig("ucloudTtsVoice", value)} /> : grokTts ? <GrokTtsVoiceSelect config={audioConfig} model={config.audioModel} value={config.grokTtsVoice} enabled={isConfigOpen} onChange={(value) => updateConfig("grokTtsVoice", value)} /> : officialMiniMaxTts ? <MiniMaxTtsVoiceSelect config={audioConfig} model={config.audioModel} value={normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice)} enabled={isConfigOpen} onChange={(value) => updateConfig("miniMaxTtsVoice", value)} /> : <Select showSearch={miniMaxTts} optionFilterProp="label" value={glmTts ? normalizeGlmTtsVoice(config.glmTtsVoice) : miniMaxTts ? normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice) : config.audioVoice} options={glmTts ? glmTtsVoiceOptions : miniMaxTts ? miniMaxTtsVoiceOptions : audioVoiceOptions} onChange={(value) => updateConfig(glmTts ? "glmTtsVoice" : miniMaxTts ? "miniMaxTtsVoice" : "audioVoice", value)} />}
-                            </Form.Item>
-                        )}
-                        {grokTts || ucloudTts ? (
-                            <Form.Item label="默认音频语言" className="mb-4">
-                                <Select value={ucloudTts ? normalizeUCloudTtsLanguage(config.ucloudTtsLanguage, config.audioModel) : normalizeGrokTtsLanguage(config.grokTtsLanguage)} options={ucloudTts ? ucloudTtsLanguageOptions(config.audioModel) : grokTtsLanguageOptions} showSearch optionFilterProp="label" onChange={(value) => updateConfig(ucloudTts ? "ucloudTtsLanguage" : "grokTtsLanguage", value)} />
-                            </Form.Item>
-                        ) : null}
-                        {!geminiTts && !ucloudTts ? (
-                            <Form.Item label="默认音频格式" className="mb-4">
-                                <Select value={isMimoTtsModel(config.audioModel) ? config.mimoTtsFormat : glmTts ? normalizeGlmTtsFormat(config.glmTtsFormat) : miniMaxTts ? normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat) : grokTts ? normalizeGrokTtsFormat(config.grokTtsFormat) : config.audioFormat} options={isMimoTtsModel(config.audioModel) ? [...mimoTtsFormatOptions] : glmTts ? glmTtsFormatOptions : miniMaxTts ? miniMaxTtsFormatOptions : grokTts ? grokTtsFormatOptions : audioFormatOptions} onChange={(value) => isMimoTtsModel(config.audioModel) ? updateConfig("mimoTtsFormat", value) : updateConfig(glmTts ? "glmTtsFormat" : miniMaxTts ? "miniMaxTtsFormat" : grokTts ? "grokTtsFormat" : "audioFormat", value)} />
-                            </Form.Item>
-                        ) : null}
-                        {!geminiTts && !isMimoTtsModel(config.audioModel) ? (
-                            <Form.Item label="默认音频语速" className="mb-4">
-                                <Input
-                                    type="number"
-                                    min={glmTts || miniMaxTts || ucloudTts ? 0.5 : grokTts ? 0.7 : 0.25}
-                                    max={glmTts || miniMaxTts || ucloudTts ? 2 : grokTts ? 1.5 : 4}
-                                    step={0.05}
-                                    value={glmTts ? config.glmTtsSpeed : miniMaxTts ? config.miniMaxTtsSpeed : grokTts ? config.grokTtsSpeed : ucloudTts ? config.ucloudTtsSpeed : config.audioSpeed}
-                                    onChange={(event) => updateConfig(glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : ucloudTts ? "ucloudTtsSpeed" : "audioSpeed", event.target.value)}
-                                    onBlur={(event) => updateConfig(glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : ucloudTts ? "ucloudTtsSpeed" : "audioSpeed", glmTts || ucloudTts ? normalizeGlmTtsSpeed(event.target.value) : miniMaxTts ? normalizeMiniMaxTtsSpeed(event.target.value) : grokTts ? normalizeGrokTtsSpeed(event.target.value) : normalizeAudioSpeedValue(event.target.value))}
-                                />
-                            </Form.Item>
-                        ) : null}
-                    </div>
-                    <Form.Item label="已有内容的节点再次生成时" className="mb-4">
-                        <Radio.Group value={config.nodeRegenerateBehavior} onChange={(event) => updateConfig("nodeRegenerateBehavior", event.target.value)} style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", width: "100%", gap: 8 }}>
-                            <Radio value="overwrite">
-                                <span className="block text-sm font-medium">覆盖当前节点</span>
-                                <span className="mt-0.5 block text-xs opacity-60">直接替换该节点的内容和参数，想保留旧结果时，先复制或切换节点模式</span>
-                            </Radio>
-                            <Radio value="new-node">
-                                <span className="block text-sm font-medium">新建衍生节点</span>
-                                <span className="mt-0.5 block text-xs opacity-60">保留当前节点，新建一个节点承接生成结果，适合做变体或分支</span>
-                            </Radio>
-                        </Radio.Group>
-                    </Form.Item>
-                    <div className="mb-4 grid gap-3 md:grid-cols-4">
-                        <FeatureSwitch title="流式传输" description="开启后请求中追加 stream，支持读取中间图片并避免长时间无数据。" checked={Boolean(config.streamImages)} onChange={(checked) => updateConfig("streamImages", checked ? "1" : "")} />
-                        <FeatureSwitch title="返回 Base64 图片" description="开启后 Image API 请求会追加 response_format: b64_json。" checked={Boolean(config.responseFormatB64Json)} onChange={(checked) => updateConfig("responseFormatB64Json", checked ? "1" : "")} />
-                        <FeatureSwitch title="Codex CLI 兼容模式" description="开启后减少不兼容参数，并追加防提示词改写前缀。" checked={Boolean(config.codexCli)} onChange={(checked) => updateConfig("codexCli", checked ? "1" : "")} />
-                        <FeatureSwitch title="视频音频生成" description="视频默认生成同步音频。" checked={config.videoGenerateAudio === "true"} onChange={(checked) => updateConfig("videoGenerateAudio", String(checked))} />
-                    </div>
-                    {canUseUserStorageProvider ? (
-                        <>
-                            <section className="mb-5 mt-4 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-800 dark:bg-stone-900/50">
-                                <div className="flex items-center justify-between gap-3">
-                                    <div>
-                                        <div className="text-sm font-medium">用户 S3/R2 存储</div>
-                                        <div className="mt-1 text-xs text-stone-500">
-                                            开启后，新生成图片和媒体文件会优先保存到你的 S3 兼容对象存储。
-                                            {storageUsageText ? <>当前容量：{storageUsageText}</> : null}
+                                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                            {filteredPresets.map((preset) => {
+                                                const matched = activeChannel.protocol === preset.protocol && (!preset.baseUrl || activeBaseUrl === preset.baseUrl);
+                                                const workflow = isWorkflowProtocol(preset.protocol);
+                                                return (
+                                                    <div
+                                                        key={preset.id}
+                                                        role="button"
+                                                        tabIndex={0}
+                                                        onClick={() => patchLocalChannel(activeChannel.id, { name: preset.name, protocol: preset.protocol, baseUrl: preset.baseUrl })}
+                                                        onKeyDown={(event) => {
+                                                            if (event.key === "Enter" || event.key === " ") {
+                                                                event.preventDefault();
+                                                                patchLocalChannel(activeChannel.id, { name: preset.name, protocol: preset.protocol, baseUrl: preset.baseUrl });
+                                                            }
+                                                        }}
+                                                        className={`group flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                                                            matched
+                                                                ? "border-stone-900 bg-stone-100/90 dark:border-stone-200 dark:bg-stone-800/80"
+                                                                : "border-stone-200 hover:border-stone-400 hover:bg-stone-50 dark:border-stone-800 dark:hover:border-stone-600 dark:hover:bg-stone-900/70"
+                                                        }`}
+                                                    >
+                                                        {preset.icon ? (
+                                                            <img src={preset.icon} alt="" className={`size-8 shrink-0 rounded-md object-contain ${preset.invertInDark ? "dark:invert" : ""} ${preset.id === "ucloud" || preset.id === "metaso" ? "dark:bg-stone-100 dark:p-0.5" : ""}`} />
+                                                        ) : (
+                                                            <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-stone-100 text-xs font-semibold text-stone-500 dark:bg-stone-800/80 dark:text-stone-400">
+                                                                {preset.name.slice(0, 1).toUpperCase()}
+                                                            </span>
+                                                        )}
+                                                        <div className="min-w-0 flex-1">
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <div className="flex min-w-0 items-baseline gap-1.5">
+                                                                    <span className="shrink-0 text-sm font-medium">{preset.name}</span>
+                                                                    {preset.description ? <span className="truncate text-xs text-stone-500 dark:text-stone-400">{protocolHostLabel(preset.baseUrl, workflow)}</span> : null}
+                                                                </div>
+                                                                <div className="flex shrink-0 items-center gap-1.5">
+                                                                    {workflow ? (
+                                                                        <span className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-stone-700/80 dark:text-stone-300">工作流</span>
+                                                                    ) : preset.protocol === "tokendance" ? (
+                                                                        <span className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-stone-700/80 dark:text-stone-300">OAuth</span>
+                                                                    ) : null}
+                                                                    {preset.apiKeyUrl ? (
+                                                                        <a
+                                                                            href={preset.apiKeyUrl}
+                                                                            target="_blank"
+                                                                            rel="noreferrer"
+                                                                            title={`获取 ${preset.name} API Key`}
+                                                                            onClick={(event) => event.stopPropagation()}
+                                                                            className="inline-flex size-5 items-center justify-center rounded text-stone-400 transition-colors hover:bg-stone-200 hover:text-stone-900 dark:hover:bg-stone-700 dark:hover:text-stone-100"
+                                                                        >
+                                                                            <ExternalLink className="size-3" />
+                                                                        </a>
+                                                                    ) : null}
+                                                                    {matched ? <Check className="size-3.5 text-stone-900 dark:text-stone-100" /> : null}
+                                                                </div>
+                                                            </div>
+                                                            <div className="mt-0.5 truncate text-xs text-stone-500 dark:text-stone-400" title={preset.description}>{preset.description || protocolHostLabel(preset.baseUrl, workflow)}</div>
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
                                         </div>
                                     </div>
-                                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-                                        <Button size="small" loading={measuringStorageType === "s3"} onClick={() => void measureStorage(userStorage)}>
-                                            统计容量
-                                        </Button>
-                                        <span className="text-xs text-stone-500">路径 / 子域名</span>
-                                        <Switch size="small" checked={userStorage.bucketInHost} onChange={(bucketInHost) => setUserStorage((value) => ({ ...value, bucketInHost }))} />
-                                        <span className="text-xs text-stone-500">自动同步</span>
-                                        <Switch size="small" checked={config.syncStorageConfig} onChange={(checked) => updateConfig("syncStorageConfig", checked)} />
-                                        <Switch checked={userStorage.enabled} disabled={userWebDAVStorage.enabled} onChange={(enabled) => setUserStorage((value) => ({ ...value, enabled }))} />
+                                </div>
+                            ) : null}
+
+                            {activeSection === "models" ? (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h3 className="m-0 text-base font-semibold">默认模型</h3>
+                                        <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">为画布和各创作工作台指定默认使用的模型，单个节点仍可单独切换。</p>
+                                    </div>
+                                    {effectiveMode === "remote" ? (
+                                        <div className="rounded-xl border border-stone-200 bg-stone-50/70 px-4 py-3 text-sm dark:border-stone-800 dark:bg-stone-900/50">
+                                            <div className="font-medium text-stone-900 dark:text-stone-100">云端渠道运行中</div>
+                                            <div className="mt-1 text-xs text-stone-500 dark:text-stone-400">由系统后台渠道转发请求，当前可用 {modelChannel?.availableModels.length || 0} 个模型。</div>
+                                        </div>
+                                    ) : null}
+                                    <div className="grid gap-4 md:grid-cols-2">
+                                        {modelGroups.map((group) => (
+                                            <Form.Item key={group.modelKey} label={group.defaultLabel} style={{ marginBottom: 0 }}>
+                                                <ModelPicker
+                                                    config={modelConfig}
+                                                    value={modelConfig[group.modelKey]}
+                                                    channelId={modelConfig[group.channelKey]}
+                                                    workflowRef={group.workflowKey ? modelConfig[group.workflowKey] : undefined}
+                                                    onWorkflowChange={group.workflowKey ? (ref) => updateConfig(group.workflowKey!, ref) : undefined}
+                                                    onChange={(model, channelId) => {
+                                                        updateConfig(group.modelKey, model);
+                                                        if (channelId) updateConfig(group.channelKey, channelId);
+                                                    }}
+                                                    capability={group.capability}
+                                                    fullWidth
+                                                />
+                                            </Form.Item>
+                                        ))}
+                                    </div>
+                                    {effectiveMode === "local" ? (
+                                        <div className="border-t border-stone-200 pt-5 dark:border-stone-800">
+                                            <Form.Item label="系统提示词" extra="本地直连模式下作为文本请求的默认系统提示词。" style={{ marginBottom: 0 }}>
+                                                <Input.TextArea rows={4} value={config.systemPrompt} placeholder="例如：你是一位擅长电影感写实摄影的视觉导演。" onChange={(event) => updateConfig("systemPrompt", event.target.value)} />
+                                            </Form.Item>
+                                        </div>
+                                    ) : null}
+                                </div>
+                            ) : null}
+
+                            {activeSection === "audio" ? (
+                                <div className="space-y-5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div>
+                                            <h3 className="m-0 text-base font-semibold">音频设置</h3>
+                                            <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">参数项会跟随当前默认音频模型自动适配。</p>
+                                        </div>
+                                        <span className="rounded-md bg-stone-100 px-2.5 py-1 text-xs text-stone-600 dark:bg-stone-900 dark:text-stone-300">
+                                            当前音频模型：{modelConfig.audioModel || "未选择"}
+                                        </span>
+                                    </div>
+                                    <div className="grid gap-4 md:grid-cols-2">
+                                        {geminiTts ? (
+                                            <Form.Item label="默认 Gemini 音色" style={{ marginBottom: 0 }}>
+                                                <Select showSearch optionFilterProp="label" value={normalizeGeminiTtsVoice(config.geminiTtsVoice)} options={geminiTtsVoiceOptions} onChange={(value) => updateConfig("geminiTtsVoice", value)} />
+                                            </Form.Item>
+                                        ) : isMimoPresetTtsModel(config.audioModel) ? (
+                                            <Form.Item label="默认 MiMo 音色" style={{ marginBottom: 0 }}>
+                                                <Select value={config.mimoTtsVoice} options={[...mimoTtsVoiceOptions]} onChange={(value) => updateConfig("mimoTtsVoice", value)} />
+                                            </Form.Item>
+                                        ) : isMimoVoiceDesignModel(config.audioModel) ? (
+                                            <Form.Item label="默认音色描述" style={{ marginBottom: 0 }}>
+                                                <Input value={config.mimoVoiceDesignPrompt} placeholder="例如：年轻女性，声音清亮自然，有亲和力。" onChange={(event) => updateConfig("mimoVoiceDesignPrompt", event.target.value)} />
+                                            </Form.Item>
+                                        ) : isMimoTtsModel(config.audioModel) ? null : (
+                                            <Form.Item label="默认音频声音" style={{ marginBottom: 0 }}>
+                                                {ucloudTts ? <UCloudTtsVoiceSelect config={audioConfig} model={config.audioModel} value={config.ucloudTtsVoice} enabled={isConfigOpen} onChange={(value) => updateConfig("ucloudTtsVoice", value)} /> : grokTts ? <GrokTtsVoiceSelect config={audioConfig} model={config.audioModel} value={config.grokTtsVoice} enabled={isConfigOpen} onChange={(value) => updateConfig("grokTtsVoice", value)} /> : officialMiniMaxTts ? <MiniMaxTtsVoiceSelect config={audioConfig} model={config.audioModel} value={normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice)} enabled={isConfigOpen} onChange={(value) => updateConfig("miniMaxTtsVoice", value)} /> : <Select showSearch={miniMaxTts} optionFilterProp="label" value={glmTts ? normalizeGlmTtsVoice(config.glmTtsVoice) : miniMaxTts ? normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice) : config.audioVoice} options={glmTts ? glmTtsVoiceOptions : miniMaxTts ? miniMaxTtsVoiceOptions : audioVoiceOptions} onChange={(value) => updateConfig(glmTts ? "glmTtsVoice" : miniMaxTts ? "miniMaxTtsVoice" : "audioVoice", value)} />}
+                                            </Form.Item>
+                                        )}
+                                        {grokTts || ucloudTts ? (
+                                            <Form.Item label="默认音频语言" style={{ marginBottom: 0 }}>
+                                                <Select value={ucloudTts ? normalizeUCloudTtsLanguage(config.ucloudTtsLanguage, config.audioModel) : normalizeGrokTtsLanguage(config.grokTtsLanguage)} options={ucloudTts ? ucloudTtsLanguageOptions(config.audioModel) : grokTtsLanguageOptions} showSearch optionFilterProp="label" onChange={(value) => updateConfig(ucloudTts ? "ucloudTtsLanguage" : "grokTtsLanguage", value)} />
+                                            </Form.Item>
+                                        ) : null}
+                                        {!geminiTts && !ucloudTts ? (
+                                            <Form.Item label="默认音频格式" style={{ marginBottom: 0 }}>
+                                                <Select value={isMimoTtsModel(config.audioModel) ? config.mimoTtsFormat : glmTts ? normalizeGlmTtsFormat(config.glmTtsFormat) : miniMaxTts ? normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat) : grokTts ? normalizeGrokTtsFormat(config.grokTtsFormat) : config.audioFormat} options={isMimoTtsModel(config.audioModel) ? [...mimoTtsFormatOptions] : glmTts ? glmTtsFormatOptions : miniMaxTts ? miniMaxTtsFormatOptions : grokTts ? grokTtsFormatOptions : audioFormatOptions} onChange={(value) => isMimoTtsModel(config.audioModel) ? updateConfig("mimoTtsFormat", value) : updateConfig(glmTts ? "glmTtsFormat" : miniMaxTts ? "miniMaxTtsFormat" : grokTts ? "grokTtsFormat" : "audioFormat", value)} />
+                                            </Form.Item>
+                                        ) : null}
+                                        {!geminiTts && !isMimoTtsModel(config.audioModel) ? (
+                                            <Form.Item label="默认音频语速" style={{ marginBottom: 0 }}>
+                                                <Input
+                                                    type="number"
+                                                    min={glmTts || miniMaxTts || ucloudTts ? 0.5 : grokTts ? 0.7 : 0.25}
+                                                    max={glmTts || miniMaxTts || ucloudTts ? 2 : grokTts ? 1.5 : 4}
+                                                    step={0.05}
+                                                    value={glmTts ? config.glmTtsSpeed : miniMaxTts ? config.miniMaxTtsSpeed : grokTts ? config.grokTtsSpeed : ucloudTts ? config.ucloudTtsSpeed : config.audioSpeed}
+                                                    onChange={(event) => updateConfig(glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : ucloudTts ? "ucloudTtsSpeed" : "audioSpeed", event.target.value)}
+                                                    onBlur={(event) => updateConfig(glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : ucloudTts ? "ucloudTtsSpeed" : "audioSpeed", glmTts || ucloudTts ? normalizeGlmTtsSpeed(event.target.value) : miniMaxTts ? normalizeMiniMaxTtsSpeed(event.target.value) : grokTts ? normalizeGrokTtsSpeed(event.target.value) : normalizeAudioSpeedValue(event.target.value))}
+                                                />
+                                            </Form.Item>
+                                        ) : null}
+                                    </div>
+                                    {(!isMimoTtsModel(config.audioModel) || isMimoPresetTtsModel(config.audioModel) || isMimoVoiceCloneModel(config.audioModel)) && !glmTts && !grokTts && !miniMaxTts ? (
+                                        <Form.Item label="默认音频指令" style={{ marginBottom: 0 }}>
+                                            <Input.TextArea rows={3} value={config.audioInstructions} placeholder="例如：自然、温暖、适合旁白。" onChange={(event) => updateConfig("audioInstructions", event.target.value)} />
+                                        </Form.Item>
+                                    ) : null}
+                                </div>
+                            ) : null}
+
+                            {activeSection === "canvas" ? (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h3 className="m-0 text-base font-semibold">画布与生成</h3>
+                                        <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">配置画布节点的默认生成策略与全局请求选项。</p>
+                                    </div>
+                                    <Form.Item label="已有内容的节点再次生成时">
+                                        <Radio.Group value={config.nodeRegenerateBehavior} onChange={(event) => updateConfig("nodeRegenerateBehavior", event.target.value)} className="grid! w-full gap-3 md:grid-cols-2">
+                                            {[
+                                                { value: "overwrite", title: "覆盖当前节点", description: "直接替换该节点的内容和参数，想保留旧结果时，先复制或切换节点模式。" },
+                                                { value: "new-node", title: "新建衍生节点", description: "保留当前节点，新建一个节点承接生成结果，适合做变体或分支。" },
+                                            ].map((option) => (
+                                                <label
+                                                    key={option.value}
+                                                    className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3.5 transition-colors ${
+                                                        config.nodeRegenerateBehavior === option.value
+                                                            ? "border-stone-900 bg-stone-100/80 dark:border-stone-200 dark:bg-stone-800/70"
+                                                            : "border-stone-200 hover:border-stone-400 dark:border-stone-800 dark:hover:border-stone-600"
+                                                    }`}
+                                                >
+                                                    <Radio value={option.value} className="mt-0.5" />
+                                                    <span>
+                                                        <span className="block text-sm font-medium">{option.title}</span>
+                                                        <span className="mt-1 block text-xs leading-5 text-stone-500 dark:text-stone-400">{option.description}</span>
+                                                    </span>
+                                                </label>
+                                            ))}
+                                        </Radio.Group>
+                                    </Form.Item>
+                                    <div className="max-w-xs">
+                                        <Form.Item label="画布默认生图张数" extra="新建画布生图和配置节点默认使用，单个节点仍可单独覆盖。" style={{ marginBottom: 0 }}>
+                                            <Input
+                                                type="number"
+                                                min={1}
+                                                max={15}
+                                                value={config.canvasImageCount}
+                                                onChange={(event) => updateConfig("canvasImageCount", event.target.value)}
+                                                onBlur={(event) => updateConfig("canvasImageCount", normalizeImageCount(event.target.value))}
+                                            />
+                                        </Form.Item>
+                                    </div>
+                                    <div className="grid gap-3 md:grid-cols-2">
+                                        <FeatureSwitch title="流式传输" description="开启后请求中追加 stream，支持读取中间图片并避免长时间无数据。" checked={Boolean(config.streamImages)} onChange={(checked) => updateConfig("streamImages", checked ? "1" : "")} />
+                                        <FeatureSwitch title="返回 Base64 图片" description="开启后 Image API 请求会追加 response_format: b64_json。" checked={Boolean(config.responseFormatB64Json)} onChange={(checked) => updateConfig("responseFormatB64Json", checked ? "1" : "")} />
+                                        <FeatureSwitch title="Codex CLI 兼容模式" description="开启后减少不兼容参数，并追加防提示词改写前缀。" checked={Boolean(config.codexCli)} onChange={(checked) => updateConfig("codexCli", checked ? "1" : "")} />
+                                        <FeatureSwitch title="视频音频生成" description="视频默认生成同步音频。" checked={config.videoGenerateAudio === "true"} onChange={(checked) => updateConfig("videoGenerateAudio", String(checked))} />
                                     </div>
                                 </div>
-                                {userStorage.enabled ? (
-                                    <div className="mt-3 grid gap-3 md:grid-cols-2">
-                                        <Input value={userStorage.name} placeholder="配置名称" onChange={(event) => setUserStorage((value) => ({ ...value, name: event.target.value }))} />
-                                        <Input value={userStorage.endpoint} placeholder="Endpoint，例如 https://<account>.r2.cloudflarestorage.com" onChange={(event) => setUserStorage((value) => ({ ...value, endpoint: event.target.value }))} />
-                                        <Input value={userStorage.region} placeholder="Region，R2 通常为 auto" onChange={(event) => setUserStorage((value) => ({ ...value, region: event.target.value }))} />
-                                        <Input value={userStorage.bucket} placeholder="Bucket 名称" onChange={(event) => setUserStorage((value) => ({ ...value, bucket: event.target.value }))} />
-                                        <Input value={userStorage.accessKeyId} placeholder="Access Key ID" onChange={(event) => setUserStorage((value) => ({ ...value, accessKeyId: event.target.value }))} />
-                                        <Input.Password value={userStorage.secretAccessKey} placeholder="Secret Access Key" onChange={(event) => setUserStorage((value) => ({ ...value, secretAccessKey: event.target.value }))} />
-                                        <Input value={userStorage.publicBaseUrl} placeholder="公开访问地址，例如 https://pub-xxx.r2.dev" onChange={(event) => setUserStorage((value) => ({ ...value, publicBaseUrl: event.target.value }))} />
-                                        <Input value={userStorage.pathPrefix} placeholder="保存路径前缀，例如 images" onChange={(event) => setUserStorage((value) => ({ ...value, pathPrefix: event.target.value }))} />
-                                    </div>
-                                ) : null}
-                            </section>
-                            <section className="mb-5 mt-4 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-800 dark:bg-stone-900/50">
-                                <div className="flex items-center justify-between gap-3">
-                                    <div>
-                                        <div className="text-sm font-medium">WebDAV 存储</div>
-                                        <div className="mt-1 text-xs text-stone-500">
-                                            开启后，新生成图片和媒体文件会优先保存到你的 WebDAV。
-                                            {webDAVStorageUsageText ? <>当前容量：{webDAVStorageUsageText}</> : null}
+                            ) : null}
+
+                            {activeSection === "s3" && canUseUserStorageProvider ? (
+                                <div className="space-y-5">
+                                    <div className="flex flex-wrap items-start justify-between gap-3">
+                                        <div>
+                                            <h3 className="m-0 text-base font-semibold">S3 / R2 对象存储</h3>
+                                            <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">
+                                                开启后，新生成图片和媒体文件会优先保存到你的 S3 兼容对象存储。
+                                                {storageUsageText ? ` 当前容量：${storageUsageText}` : ""}
+                                            </p>
+                                        </div>
+                                        <div className="flex items-center gap-3">
+                                            <Button size="small" loading={measuringStorageType === "s3"} onClick={() => void measureStorage(userStorage)}>
+                                                统计容量
+                                            </Button>
+                                            <Switch checked={userStorage.enabled} disabled={userWebDAVStorage.enabled} onChange={(enabled) => setUserStorage((value) => ({ ...value, enabled }))} />
                                         </div>
                                     </div>
-                                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-                                        <Button size="small" loading={measuringStorageType === "webdav"} onClick={() => void measureStorage(userWebDAVStorage)}>
-                                            统计容量
-                                        </Button>
-                                        <span className="text-xs text-stone-500">自动同步</span>
-                                        <Switch size="small" checked={config.syncWebDAVStorageConfig} onChange={(checked) => updateConfig("syncWebDAVStorageConfig", checked)} />
-                                        <Switch checked={userWebDAVStorage.enabled} disabled={userStorage.enabled} onChange={(enabled) => setUserWebDAVStorage((value) => ({ ...value, enabled }))} />
+                                    {userWebDAVStorage.enabled ? (
+                                        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                                            当前已启用 WebDAV 存储，S3 / R2 与 WebDAV 不能同时启用。
+                                        </div>
+                                    ) : null}
+                                    <div className="grid gap-4 md:grid-cols-2">
+                                        <Form.Item label="配置名称" style={{ marginBottom: 0 }}>
+                                            <Input value={userStorage.name} placeholder="例如：Cloudflare R2" onChange={(event) => setUserStorage((value) => ({ ...value, name: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="上传服务地址 (Endpoint)" style={{ marginBottom: 0 }}>
+                                            <Input value={userStorage.endpoint} placeholder="https://<account>.r2.cloudflarestorage.com" onChange={(event) => setUserStorage((value) => ({ ...value, endpoint: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="存储区域 (Region)" style={{ marginBottom: 0 }}>
+                                            <Input value={userStorage.region} placeholder="R2 通常填写 auto" onChange={(event) => setUserStorage((value) => ({ ...value, region: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="存储桶名称 (Bucket)" style={{ marginBottom: 0 }}>
+                                            <Input value={userStorage.bucket} placeholder="Bucket 名称" onChange={(event) => setUserStorage((value) => ({ ...value, bucket: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="Access Key ID" style={{ marginBottom: 0 }}>
+                                            <Input value={userStorage.accessKeyId} placeholder="Access Key ID" onChange={(event) => setUserStorage((value) => ({ ...value, accessKeyId: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="Secret Access Key" style={{ marginBottom: 0 }}>
+                                            <Input.Password value={userStorage.secretAccessKey} placeholder="Secret Access Key" onChange={(event) => setUserStorage((value) => ({ ...value, secretAccessKey: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="公开访问地址" style={{ marginBottom: 0 }}>
+                                            <Input value={userStorage.publicBaseUrl} placeholder="https://pub-xxx.r2.dev" onChange={(event) => setUserStorage((value) => ({ ...value, publicBaseUrl: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="保存路径前缀" style={{ marginBottom: 0 }}>
+                                            <Input value={userStorage.pathPrefix} placeholder="例如：images" onChange={(event) => setUserStorage((value) => ({ ...value, pathPrefix: event.target.value }))} />
+                                        </Form.Item>
+                                    </div>
+                                    <div className="grid gap-3 md:grid-cols-2">
+                                        <FeatureSwitch title="路径 / 子域名" description="开启后使用存储桶子域名方式，关闭则采用路径方式。" checked={userStorage.bucketInHost} onChange={(bucketInHost) => setUserStorage((value) => ({ ...value, bucketInHost }))} />
+                                        <FeatureSwitch title="自动同步配置" description="登录后将当前 S3 / R2 配置同步保存到账号云端。" checked={config.syncStorageConfig} onChange={(checked) => updateConfig("syncStorageConfig", checked)} />
                                     </div>
                                 </div>
-                                {userWebDAVStorage.enabled ? (
-                                    <div className="mt-3 grid gap-3 md:grid-cols-2">
-                                        <Input value={userWebDAVStorage.name} placeholder="配置名称" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, name: event.target.value }))} />
-                                        <Input value={userWebDAVStorage.endpoint} placeholder="WebDAV 地址" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, endpoint: event.target.value }))} />
-                                        <Input value={userWebDAVStorage.pathPrefix} placeholder="远程目录" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, pathPrefix: event.target.value }))} />
-                                        <Input value={userWebDAVStorage.username} placeholder="用户名" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, username: event.target.value }))} />
-                                        <Input.Password value={userWebDAVStorage.password} placeholder="密码 / 应用密码" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, password: event.target.value }))} />
+                            ) : null}
+
+                            {activeSection === "webdav" && canUseUserStorageProvider ? (
+                                <div className="space-y-5">
+                                    <div className="flex flex-wrap items-start justify-between gap-3">
+                                        <div>
+                                            <h3 className="m-0 text-base font-semibold">WebDAV 存储</h3>
+                                            <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">
+                                                开启后，新生成图片和媒体文件会优先保存到你的 WebDAV。
+                                                {webDAVStorageUsageText ? ` 当前容量：${webDAVStorageUsageText}` : ""}
+                                            </p>
+                                        </div>
+                                        <div className="flex items-center gap-3">
+                                            <Button size="small" loading={measuringStorageType === "webdav"} onClick={() => void measureStorage(userWebDAVStorage)}>
+                                                统计容量
+                                            </Button>
+                                            <Switch checked={userWebDAVStorage.enabled} disabled={userStorage.enabled} onChange={(enabled) => setUserWebDAVStorage((value) => ({ ...value, enabled }))} />
+                                        </div>
                                     </div>
-                                ) : null}
-                            </section>
-                        </>
-                    ) : null}
-                    {(!isMimoTtsModel(config.audioModel) || isMimoPresetTtsModel(config.audioModel) || isMimoVoiceCloneModel(config.audioModel)) && !glmTts && !grokTts && !miniMaxTts ? (
-                        <Form.Item label="默认音频指令" className="mb-4">
-                            <Input.TextArea rows={2} value={config.audioInstructions} placeholder="例如：自然、温暖、适合旁白。" onChange={(event) => updateConfig("audioInstructions", event.target.value)} />
-                        </Form.Item>
-                    ) : null}
-                    {effectiveMode === "local" ? (
-                        <Form.Item label="系统提示词" className="mb-0">
-                            <Input.TextArea rows={3} value={config.systemPrompt} placeholder="例如：你是一位擅长电影感写实摄影的视觉导演。" onChange={(event) => updateConfig("systemPrompt", event.target.value)} />
-                        </Form.Item>
-                    ) : null}
-                </Form>
-            </div>
+                                    {userStorage.enabled ? (
+                                        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                                            当前已启用 S3 / R2 存储，WebDAV 与 S3 / R2 不能同时启用。
+                                        </div>
+                                    ) : null}
+                                    <div className="grid gap-4 md:grid-cols-2">
+                                        <Form.Item label="配置名称" style={{ marginBottom: 0 }}>
+                                            <Input value={userWebDAVStorage.name} placeholder="例如：坚果云 / Alist" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, name: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="WebDAV 地址" style={{ marginBottom: 0 }}>
+                                            <Input value={userWebDAVStorage.endpoint} placeholder="https://dav.example.com" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, endpoint: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="远程目录" style={{ marginBottom: 0 }}>
+                                            <Input value={userWebDAVStorage.pathPrefix} placeholder="例如：infinite-canvas" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, pathPrefix: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="用户名" style={{ marginBottom: 0 }}>
+                                            <Input value={userWebDAVStorage.username} placeholder="用户名" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, username: event.target.value }))} />
+                                        </Form.Item>
+                                        <Form.Item label="密码 / 应用密码" style={{ marginBottom: 0 }}>
+                                            <Input.Password value={userWebDAVStorage.password} placeholder="密码 / 应用密码" onChange={(event) => setUserWebDAVStorage((value) => ({ ...value, password: event.target.value }))} />
+                                        </Form.Item>
+                                    </div>
+                                    <div className="max-w-md">
+                                        <FeatureSwitch title="自动同步配置" description="登录后将当前 WebDAV 配置同步保存到账号云端。" checked={config.syncWebDAVStorageConfig} onChange={(checked) => updateConfig("syncWebDAVStorageConfig", checked)} />
+                                    </div>
+                                </div>
+                            ) : null}
+                        </Form>
+                    </div>
+                </div>
             </Modal>
             {modelSelectChannel && isWorkflowProtocol(modelSelectChannel.protocol) ? (
                 <Modal title={`${modelSelectChannel.name || "工作流渠道"} · ${modelSelectChannel.protocol === "runninghub" ? "RunningHub" : "ComfyUI"} 工作流`} open width="75vw" centered onCancel={finishWorkflowChannel} footer={<Button type="primary" onClick={finishWorkflowChannel}>完成</Button>} styles={{ body: { maxHeight: "76vh", overflowY: "auto" } }}>
@@ -750,4 +1085,13 @@ function formatBytes(bytes: number) {
     if (bytes < 1024) return `${bytes}B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+}
+
+function protocolHostLabel(baseUrl: string, workflow: boolean) {
+    if (!baseUrl) return workflow ? "本地 / 自定义工作流服务" : "自定义服务地址";
+    try {
+        return new URL(baseUrl).host;
+    } catch {
+        return baseUrl;
+    }
 }

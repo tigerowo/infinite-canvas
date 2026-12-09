@@ -33,7 +33,10 @@ func BuildTokenDanceChannelURL(channel model.ModelChannel, path string) string {
 		if strings.HasSuffix(strings.ToLower(baseURL), "/v1") {
 			baseURL = strings.TrimRight(baseURL[:len(baseURL)-len("/v1")], "/")
 		}
-		break
+		return baseURL + path
+	}
+	if !strings.HasSuffix(strings.ToLower(baseURL), "/v1") {
+		baseURL += "/v1"
 	}
 	return baseURL + path
 }

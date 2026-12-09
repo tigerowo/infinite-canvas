@@ -1,8 +1,8 @@
 "use client";
 
 import { FolderPlus, Search } from "lucide-react";
-import { type UIEvent, useEffect, useState } from "react";
-import { App, Button, Empty, Input, Spin, Tag } from "antd";
+import { type UIEvent, useEffect, useMemo, useState } from "react";
+import { App, Button, Divider, Empty, Input, Masonry, Spin, Tag } from "antd";
 
 import { PromptCard } from "@/components/prompts/prompt-card";
 import { PromptDetailDialog } from "@/components/prompts/prompt-detail-dialog";
@@ -11,6 +11,8 @@ import { useCopyText } from "@/hooks/use-copy-text";
 import { cn } from "@/lib/utils";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { ALL_PROMPTS_OPTION, type Prompt } from "@/services/api/prompts";
+
+const MASONRY_COLUMNS = { xs: 1, sm: 2, xl: 3, xxl: 4 };
 
 export default function PromptsPage() {
     const { message } = App.useApp();
@@ -22,6 +24,7 @@ export default function PromptsPage() {
     const addAsset = useAssetStore((state) => state.addAsset);
     const copyText = useCopyText();
     const { query, items: promptItems, tags: promptTags, categories: promptCategoryOptions, total: totalPrompts } = usePromptList({ keyword: titleKeyword, tags: selectedTags, category: selectedCategory });
+    const masonryItems = useMemo(() => promptItems.map((item) => ({ key: item.id, data: item })), [promptItems]);
 
     useEffect(() => {
         if (query.isError) {
@@ -104,25 +107,46 @@ export default function PromptsPage() {
 
                 {!query.isLoading ? (
                     <div>
-                        <div className="mx-auto grid max-w-7xl gap-5 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-                            {promptItems.map((item) => (
-                                <PromptCard
-                                    key={item.id}
-                                    item={item}
-                                    onOpen={() => setSelectedPrompt(item)}
-                                    onCopy={() => copyText(item.prompt, "提示词已复制")}
-                                    extraAction={
-                                        <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => savePromptAsset(item)}>
-                                            加入我的素材
-                                        </Button>
-                                    }
-                                />
-                            ))}
-                        </div>
-                        {promptItems.length === 0 ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有找到匹配的提示词" className="py-16" /> : null}
-                        <div className="mx-auto mt-6 max-w-7xl text-center text-xs text-stone-500 dark:text-stone-400">
-                            {query.isFetchingNextPage ? "加载中..." : query.hasNextPage ? "继续向下滚动加载更多" : promptItems.length > 0 ? "已经到底了" : null}
-                        </div>
+                        {promptItems.length > 0 ? (
+                            <Masonry
+                                className="mx-auto max-w-7xl"
+                                columns={MASONRY_COLUMNS}
+                                gutter={20}
+                                fresh
+                                items={masonryItems}
+                                itemRender={({ data }) => (
+                                    <PromptCard
+                                        item={data}
+                                        coverClassName="block h-auto w-full"
+                                        onOpen={() => setSelectedPrompt(data)}
+                                        onCopy={() => copyText(data.prompt, "提示词已复制")}
+                                        extraAction={
+                                            <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => savePromptAsset(data)}>
+                                                加入我的素材
+                                            </Button>
+                                        }
+                                    />
+                                )}
+                            />
+                        ) : (
+                            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有找到匹配的提示词" className="py-16" />
+                        )}
+                        {promptItems.length > 0 ? (
+                            <div className="mx-auto mt-10 max-w-7xl text-center">
+                                {query.isFetchingNextPage ? (
+                                    <div className="inline-flex items-center gap-2.5 text-sm font-medium text-stone-700 dark:text-stone-200">
+                                        <Spin size="small" />
+                                        <span>正在加载更多提示词...</span>
+                                    </div>
+                                ) : (
+                                    <Divider plain style={{ margin: 0 }}>
+                                        <span className="text-sm tracking-wide text-stone-600 dark:text-stone-300">
+                                            {query.hasNextPage ? "向下滚动加载更多" : "已展示全部提示词"}
+                                        </span>
+                                    </Divider>
+                                )}
+                            </div>
+                        ) : null}
                     </div>
                 ) : null}
             </main>

@@ -271,6 +271,7 @@ function isVideoModelName(model: string) {
         (value.includes("minimax-h3") && !miniMaxImageModels.some((name) => name.toLowerCase() === value)) ||
         value.includes("skyreels") ||
         value.includes("happyhorse") ||
+        value.includes("happywan") ||
         value.includes("runway") ||
         value.includes("aleph") ||
         value.includes("vidu") ||
