@@ -28,6 +28,7 @@ import { stopCanvasTask } from "@/services/api/canvas-tasks";
 import { comfyOutputStorageKey, getWorkflowTask, isRetryableWorkflowError, submitWorkflowTask, workflowMediaSource } from "@/services/api/workflow-generation";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { channelProtocolForConfig, normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig, type VideoElementItem, type VideoElementReference } from "@/stores/use-config-store";
+import { channelTranslationModelFields, useTranslationModelFields } from "@/stores/use-channel-translation-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceImage } from "@/types/image";
@@ -111,6 +112,7 @@ type VideoTaskRun = { id: string; controller: AbortController; backend?: Generat
 const WORKBENCH_LAYOUT_KEY = "infinite-canvas:video-workbench-layout";
 const ZOE_REFERENCE_LIMITS = { ...ARK_SEEDANCE_REFERENCE_LIMITS, maxDurationMs: SEEDANCE_REFERENCE_LIMITS.maxDurationMs };
 const MAGI2_REFERENCE_LIMITS = { ...SEEDANCE_REFERENCE_LIMITS, videos: 5, audios: 5 };
+const HAPPYWAN_REFERENCE_LIMITS = { ...ARK_SEEDANCE_REFERENCE_LIMITS, images: 50, videos: 10, audios: 10, maxDurationMs: 45_000, totalDurationMs: 45_000 };
 const logStore = localforage.createInstance({ name: "infinite-canvas", storeName: "video_generation_logs" });
 export default function VideoPage() {
     const { message } = App.useApp();
@@ -165,8 +167,9 @@ export default function VideoPage() {
     const workflowSubmissionRef = useRef(0);
 
     const model = effectiveConfig.videoModel || effectiveConfig.model;
+    const happyWan = !videoConfig.videoWorkflowRef && (modelKey(model) === "happywan" || modelKey(model) === "happywan-prime") && videoChannelProtocol(videoConfig, model) === "apimart";
     const magi2 = !videoConfig.videoWorkflowRef && modelKey(model) === "magi-2" && videoChannelProtocol(videoConfig, model) === "apimart";
-    const referenceLimits = magi2 ? MAGI2_REFERENCE_LIMITS : !videoConfig.videoWorkflowRef && modelKey(model) === "apimart-zoe" && channelProtocolForConfig({ ...videoConfig, model, videoModel: model }) === "apimart" ? ZOE_REFERENCE_LIMITS
+    const referenceLimits = happyWan ? HAPPYWAN_REFERENCE_LIMITS : magi2 ? MAGI2_REFERENCE_LIMITS : !videoConfig.videoWorkflowRef && modelKey(model) === "apimart-zoe" && channelProtocolForConfig({ ...videoConfig, model, videoModel: model }) === "apimart" ? ZOE_REFERENCE_LIMITS
         : !videoConfig.videoWorkflowRef && channelProtocolForConfig({ ...videoConfig, model, videoModel: model }) === "ark" && (modelKey(model).includes("seedance-2-5") || modelKey(model).includes("seedance2-5")) ? ARK_SEEDANCE_REFERENCE_LIMITS : SEEDANCE_REFERENCE_LIMITS;
     const autodl = !videoConfig.videoWorkflowRef && isAutoDLConfig(videoConfig, model);
     const { data: autodlWorkflow, error: autodlError } = useAutoDLWorkflow(videoConfig, model);
@@ -648,8 +651,9 @@ export default function VideoPage() {
                 return null;
             }
         }
+        const happyWan = (modelKey(modelValue) === "happywan" || modelKey(modelValue) === "happywan-prime") && videoChannelProtocol(configValue, modelValue) === "apimart";
         const magi2 = modelKey(modelValue) === "magi-2" && videoChannelProtocol(configValue, modelValue) === "apimart";
-        if (!magi2 && !(modelKey(modelValue) === "apimart-zoe" && channelProtocolForConfig({ ...configValue, model: modelValue, videoModel: modelValue }) === "apimart") && !kling && !SEEDANCE_25_FLASH.test(modelKey(modelValue)) && !isAutoDLConfig(configValue, modelValue) && !isMiniMaxH3Config(configValue, modelValue) && videoChannelProtocol(configValue, modelValue) !== "ucloud" && !isAgnesVideoV25Model(modelValue)) {
+        if (!happyWan && !magi2 && !(modelKey(modelValue) === "apimart-zoe" && channelProtocolForConfig({ ...configValue, model: modelValue, videoModel: modelValue }) === "apimart") && !kling && !SEEDANCE_25_FLASH.test(modelKey(modelValue)) && !isAutoDLConfig(configValue, modelValue) && !isMiniMaxH3Config(configValue, modelValue) && videoChannelProtocol(configValue, modelValue) !== "ucloud" && !isAgnesVideoV25Model(modelValue)) {
             const limits = channelProtocolForConfig({ ...configValue, model: modelValue, videoModel: modelValue }) === "ark" && (modelKey(modelValue).includes("seedance-2-5") || modelKey(modelValue).includes("seedance2-5")) ? ARK_SEEDANCE_REFERENCE_LIMITS : SEEDANCE_REFERENCE_LIMITS;
             const videoReferenceError = seedanceVideoReferenceError(videoReferenceItems, limits);
             if (videoReferenceError) {
@@ -657,7 +661,8 @@ export default function VideoPage() {
                 return null;
             }
         }
-        const frameReferencesEnabled = !kling && supportsVideoFrameReferences(modelValue, channelProtocolForConfig({ ...configValue, model: modelValue }));
+        const translationFields = channelTranslationModelFields(configValue, modelValue, "video");
+        const frameReferencesEnabled = !kling && (supportsVideoFrameReferences(modelValue, channelProtocolForConfig({ ...configValue, model: modelValue })) || translationFields.includes("firstFrame") || translationFields.includes("lastFrame"));
         const normalizedConfig = buildVideoConfig({ ...configValue, videoNegativePrompt: currentNegativePrompt }, modelValue);
         if (omni === "reference-to-video" && videoReferenceItems.length) normalizedConfig.videoGenerateAudio = "false";
         const imageReferences = omni === "text-to-video" ? [] : omni === "reference-to-video" ? [...referenceItems] : [...referenceItems].slice(0, kling ? omni === "transformation" ? 4 : 2 : referenceItems.length);
@@ -1569,14 +1574,17 @@ function WorkbenchPanel({
     bottomSettingsCollapsed?: boolean;
     setBottomSettingsCollapsed?: (value: boolean) => void;
 }) {
-    const frameReferencesEnabled = Boolean(config.videoWorkflowRef) || supportsVideoFrameReferences(model, channelProtocolForConfig({ ...config, model }));
+    const rawTranslationFields = useTranslationModelFields(config, model, "video");
+    const translationFields = config.videoWorkflowRef ? [] : rawTranslationFields;
+    const frameReferencesEnabled = Boolean(config.videoWorkflowRef) || supportsVideoFrameReferences(model, channelProtocolForConfig({ ...config, model })) || translationFields.includes("firstFrame") || translationFields.includes("lastFrame");
+    const happyWan = !config.videoWorkflowRef && (modelKey(model) === "happywan" || modelKey(model) === "happywan-prime") && videoChannelProtocol(config, model) === "apimart";
     const magi2 = !config.videoWorkflowRef && modelKey(model) === "magi-2" && videoChannelProtocol(config, model) === "apimart";
-    const referenceLimits = magi2 ? MAGI2_REFERENCE_LIMITS : !config.videoWorkflowRef && ((modelKey(model) === "apimart-zoe" && channelProtocolForConfig({ ...config, model, videoModel: model }) === "apimart")
+    const referenceLimits = happyWan ? HAPPYWAN_REFERENCE_LIMITS : magi2 ? MAGI2_REFERENCE_LIMITS : !config.videoWorkflowRef && ((modelKey(model) === "apimart-zoe" && channelProtocolForConfig({ ...config, model, videoModel: model }) === "apimart")
         || (channelProtocolForConfig({ ...config, model, videoModel: model }) === "ark" && (modelKey(model).includes("seedance-2-5") || modelKey(model).includes("seedance2-5")))) ? ARK_SEEDANCE_REFERENCE_LIMITS : SEEDANCE_REFERENCE_LIMITS;
     const autodl = !config.videoWorkflowRef && isAutoDLConfig(config, model);
     const { data: autodlWorkflow } = useAutoDLWorkflow(config, model);
     const cogVideoX3 = !config.videoWorkflowRef && isCogVideoX3Model(model);
-    const audioGenerationEnabled = supportsVideoAudioGeneration(model);
+    const audioGenerationEnabled = supportsVideoAudioGeneration(model) || translationFields.includes("generateAudio");
     const generateAudio = boolConfig(config.videoGenerateAudio, false);
     const klingBottomConfig = config.videoWorkflowRef ? null : resolveKlingWorkbenchConfig(config, model);
     const klingBottomVariant = klingBottomConfig?.variant || "";
@@ -1642,7 +1650,7 @@ function WorkbenchPanel({
                                 <>
                                     <QuickSelect label="清晰度" value={normalizeVideoResolutionValue(config.vquality)} options={isSeedanceVideoConfig(config) ? videoResolutionOptions.slice(0, 3) : videoResolutionOptions} onChange={(value) => { updateConfig("vquality", value); updateConfig("size", videoSizeForResolution(value, config.size)); }} />
                                     <QuickSelect label="尺寸" value={videoSizeForResolution(config.vquality, config.size)} options={videoSizeOptions(config.vquality)} onChange={(value) => updateConfig("size", value)} />
-                                    {cogVideoX3 ? <QuickSelect label="秒数" value={normalizeCogVideoX3Duration(config.videoSeconds)} options={cogVideoX3DurationOptions} onChange={(value) => updateConfig("videoSeconds", value)} /> : <QuickNumber label="秒数" value={autodl ? config.videoSeconds ?? "" : normalizeVideoSeconds(config.videoSeconds)} min={1} max={30} onChange={(value) => updateConfig("videoSeconds", value)} clampOnChange={!autodl} normalizeOnBlur={autodl ? (value) => normalizeAutoDLDuration(value, autodlWorkflow) : undefined} />}
+                                    {cogVideoX3 ? <QuickSelect label="秒数" value={normalizeCogVideoX3Duration(config.videoSeconds)} options={cogVideoX3DurationOptions} onChange={(value) => updateConfig("videoSeconds", value)} /> : <QuickNumber label="秒数" value={config.videoSeconds ?? ""} min={-1} onChange={(value) => updateConfig("videoSeconds", value)} clampOnChange={false} normalizeOnBlur={autodl ? (value) => normalizeAutoDLDuration(value, autodlWorkflow) : normalizeVideoSeconds} />}
                                     {audioGenerationEnabled ? <QuickSwitch label="生成音频" checked={generateAudio} onChange={(checked) => updateConfig("videoGenerateAudio", String(checked))} /> : null}
                                     {motionControl ? <QuickSelect label="角色朝向参考" value={normalizeCharacterOrientation(config.videoCharacterOrientation)} options={characterOrientationOptions} onChange={(value) => updateConfig("videoCharacterOrientation", value)} /> : null}
                                 </>
@@ -1927,7 +1935,7 @@ function QuickSelect({ label, value, options, onChange }: { label: string; value
     );
 }
 
-function QuickNumber({ label, value, min, max, onChange, clampOnChange = true, normalizeOnBlur }: { label: string; value: string; min: number; max: number; onChange: (value: string) => void; clampOnChange?: boolean; normalizeOnBlur?: (value: string) => string }) {
+function QuickNumber({ label, value, min, max, onChange, clampOnChange = true, normalizeOnBlur }: { label: string; value: string; min: number; max?: number; onChange: (value: string) => void; clampOnChange?: boolean; normalizeOnBlur?: (value: string) => string }) {
     return (
         <label className="grid gap-1 text-xs text-stone-500 dark:text-stone-400">
             {label}
@@ -1936,9 +1944,9 @@ function QuickNumber({ label, value, min, max, onChange, clampOnChange = true, n
     );
 }
 
-function clampQuickNumberValue(value: string, min: number, max: number) {
+function clampQuickNumberValue(value: string, min: number, max?: number) {
     const number = Math.floor(Number(value) || min);
-    return String(Math.max(min, Math.min(max, number)));
+    return String(max === undefined ? Math.max(min, number) : Math.max(min, Math.min(max, number)));
 }
 
 function KlingV26BottomSettings({ config, updateConfig, generateAudio, isKlingV3 }: { config: AiConfig; updateConfig: UpdateAiConfig; generateAudio: boolean; isKlingV3: boolean }) {
@@ -3241,7 +3249,7 @@ function normalizeKlingV3Seconds(value: string) {
 function normalizeVideoSeconds(value: string) {
     if (String(value).trim() === "-1") return "-1";
     const seconds = Math.floor(Number(value) || 6);
-    return String(Math.max(1, Math.min(30, seconds)));
+    return String(Math.max(1, seconds));
 }
 
 function normalizeVideoSize(value: string) {

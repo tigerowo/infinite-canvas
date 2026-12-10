@@ -40,6 +40,7 @@ import {
 } from "../utils/canvas-alignment";
 import { App, Button, Dropdown, Modal, Slider } from "antd";
 import { isCogVideoX3Model, modelKey, SEEDANCE_25_FLASH, supportsVideoFrameReferences } from "@/lib/video-model-capabilities";
+import { channelTranslationModelFields } from "@/stores/use-channel-translation-store";
 import { isMimoVoiceCloneModel } from "@/lib/mimo-tts";
 import { isAutoDLConfig } from "@/lib/autodl";
 import { isGlmTtsModel } from "@/lib/audio-generation";
@@ -3718,7 +3719,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
                 if (mode === "video") {
                     const videoGenerationConfig = workflowRef ? generationConfig : withCanvasVideoAdvancedConfig(generationConfig, generationContext);
-                    const frameReferencesEnabled = Boolean(workflowRef) || supportsVideoFrameReferences(videoGenerationConfig.model, channelProtocolForConfig(videoGenerationConfig));
+                    const videoTranslationFields = workflowRef ? [] : channelTranslationModelFields(videoGenerationConfig, videoGenerationConfig.model, "video");
+                    const frameReferencesEnabled = Boolean(workflowRef) || supportsVideoFrameReferences(videoGenerationConfig.model, channelProtocolForConfig(videoGenerationConfig)) || videoTranslationFields.includes("firstFrame") || videoTranslationFields.includes("lastFrame");
                     const firstFrame = frameReferencesEnabled ? generationContext.firstFrame : null;
                     const lastFrame = frameReferencesEnabled ? generationContext.lastFrame : null;
                     const videoReferenceImages = frameReferencesEnabled || isAutoDLConfig(videoGenerationConfig) ? generationContext.referenceImages : [...generationContext.referenceImages, ...[generationContext.firstFrame, generationContext.lastFrame].filter((image): image is ReferenceImage => Boolean(image))];
@@ -4414,7 +4416,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 }
                 if (node.type === CanvasNodeType.Video) {
                     const videoGenerationConfig = retryWorkflowRef ? generationConfig : context ? withCanvasVideoAdvancedConfig(generationConfig, context) : generationConfig;
-                    const frameReferencesEnabled = Boolean(retryWorkflowRef) || supportsVideoFrameReferences(videoGenerationConfig.model, channelProtocolForConfig(videoGenerationConfig));
+                    const videoTranslationFields = retryWorkflowRef ? [] : channelTranslationModelFields(videoGenerationConfig, videoGenerationConfig.model, "video");
+                    const frameReferencesEnabled = Boolean(retryWorkflowRef) || supportsVideoFrameReferences(videoGenerationConfig.model, channelProtocolForConfig(videoGenerationConfig)) || videoTranslationFields.includes("firstFrame") || videoTranslationFields.includes("lastFrame");
                     const firstFrame = frameReferencesEnabled ? context?.firstFrame || null : null;
                     const lastFrame = frameReferencesEnabled ? context?.lastFrame || null : null;
                     const references = frameReferencesEnabled || isAutoDLConfig(videoGenerationConfig) ? retryImages : [...retryImages, ...[context?.firstFrame, context?.lastFrame].filter((image): image is ReferenceImage => Boolean(image))];
@@ -5734,16 +5737,16 @@ function buildAudioGenerationMetadata(config: AiConfig, sourceMetadata?: CanvasN
 function selectAudioReference(config: AiConfig, metadata: CanvasNodeMetadata | undefined, references: ReferenceAudio[]) {
     const model = config.model || config.audioModel;
     const autodl = isAutoDLConfig(config, model);
-    const ucloud = isUCloudAudioConfig(config, model);
-    if (!autodl && !ucloud && !isMimoVoiceCloneModel(model)) return undefined;
-    const selectedId = autodl || ucloud ? metadata?.referenceAudioNodeId : metadata?.mimoVoiceCloneAudioNodeId;
-    if (ucloud && selectedId === "") return undefined;
+    const optionalAudioRef = isUCloudAudioConfig(config, model) || channelTranslationModelFields(config, model, "audio").includes("audios");
+    if (!autodl && !optionalAudioRef && !isMimoVoiceCloneModel(model)) return undefined;
+    const selectedId = autodl || optionalAudioRef ? metadata?.referenceAudioNodeId : metadata?.mimoVoiceCloneAudioNodeId;
+    if (optionalAudioRef && selectedId === "") return undefined;
     if (selectedId) {
         const selected = references.find((item) => item.id === selectedId);
         if (selected) return selected;
     }
     if (references.length === 1) return references[0];
-    if (ucloud) return undefined;
+    if (optionalAudioRef) return undefined;
     if (!references.length) throw new Error("请连接参考音频节点");
     throw new Error("已连接多个音频节点，请在音频设置中选择参考音频");
 }

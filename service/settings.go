@@ -1186,8 +1186,17 @@ func publicChannelInfos(channels []model.ModelChannel, availableModels, availabl
 		}
 		translated, _ := ParameterTranslationModels(channel.ParameterTranslation)
 		translated = filterEnabledModels(translated, models)
+		translatedFields := map[string][]string{}
+		if rawFields, err := ParameterTranslationFields(channel.ParameterTranslation); err == nil {
+			for _, name := range translated {
+				if len(rawFields[name]) > 0 {
+					translatedFields[name] = rawFields[name]
+				}
+			}
+		}
 		result = append(result, model.PublicModelChannelInfo{
 			ParameterTranslationModels: translated,
+			ParameterTranslationFields: translatedFields,
 			ID:                         channel.ID,
 			Protocol:                   channel.Protocol,
 			Name:                       channel.Name,

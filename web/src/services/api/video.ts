@@ -517,6 +517,7 @@ async function createVideoRequestBody(config: AiConfig, model: string, prompt: s
     if (tokenDance || apimartWan3 || supportsVideoAudioGeneration(model)) body.append("video_generate_audio", String(boolConfig(config.videoGenerateAudio, false)));
     if (tokenDance) body.append("video_watermark", String(boolConfig(config.videoWatermark, false)));
     const imageReferenceLimit = kieKlingOmni === "text-to-video" ? 0 : kieKlingOmni === "reference-to-video" ? input.references.length : kieKlingOmni === "transformation" ? 4 : kling ? 2
+        : (modelKey(model) === "happywan" || modelKey(model) === "happywan-prime") && videoChannelProtocol(config, model) === "apimart" ? 50
         : modelKey(model) === "apimart-zoe" && videoChannelProtocol(config, model) === "apimart" ? ARK_SEEDANCE_REFERENCE_LIMITS.images : 10;
     const files = await Promise.all(input.references.slice(0, imageReferenceLimit).map(imageReferenceToFormValue));
     files.forEach((file) => body.append("input_reference[]", file));
@@ -842,7 +843,8 @@ function isGeminiOmniFlashVideoModel(model: string) {
 function normalizeVideoSecondsForModel(model: string, value: string) {
     const options = videoDurationOptionsForModel(model);
     if (options?.includes(-1) && value.trim() === "-1") return "-1";
-    const seconds = Number(normalizeVideoSeconds(value));
+    const max = options ? Math.max(...options) : 30;
+    const seconds = Math.max(1, Math.min(max, Math.floor(Number(value) || 6)));
     return options ? closestAllowedSeconds(seconds, options) : String(seconds);
 }
 

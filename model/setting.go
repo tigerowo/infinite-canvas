@@ -117,8 +117,9 @@ type SystemPromptSetting struct {
 }
 
 type PublicModelChannelInfo struct {
-	ParameterTranslationModels []string          `json:"parameterTranslationModels,omitempty"`
-	ID                         string            `json:"id"`
+	ParameterTranslationModels []string            `json:"parameterTranslationModels,omitempty"`
+	ParameterTranslationFields map[string][]string `json:"parameterTranslationFields,omitempty"`
+	ID                         string              `json:"id"`
 	Protocol                   string            `json:"protocol"`
 	Name                       string            `json:"name"`
 	BaseURL                    string            `json:"baseUrl"`

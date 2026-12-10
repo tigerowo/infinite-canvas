@@ -367,6 +367,14 @@ func apimartVideoConfig(modelName string) apimartInputConfig {
 		config.videoRefKind = "array"
 		config.audioRefField = "audio_urls"
 		config.audioRefKind = "wan3"
+	case model == "happywan", model == "happywan-prime":
+		config.resolutionCase = "upper_video"
+		config.maxImageRefs = 50
+		config.imageRefKind = "seedance2"
+		config.videoRefField = "video_urls"
+		config.videoRefKind = "array"
+		config.audioRefField = "audio_urls"
+		config.audioRefKind = "wan3"
 	case strings.Contains(model, "wan2-7-r2v"), strings.Contains(model, "wan2.7-r2v"):
 		config.aspectField = "size"
 		config.resolutionCase = "upper_video"
@@ -810,6 +818,29 @@ func applyAPIMartVideoDefaults(payload map[string]any, modelName string) {
 			payload["duration"] = duration
 		}
 	}
+	if model == "happywan" || model == "happywan-prime" {
+		if payload["generation_type"] == "reference" && isEmptyValue(payload["video_urls"]) && isEmptyValue(payload["audio_urls"]) && isEmptyValue(payload["audio_url"]) && isEmptyValue(payload["omni_reference_task_type"]) {
+			payload["omni_reference_task_type"] = "reference"
+		}
+		switch strings.ToLower(strings.TrimSpace(toStringSafe(payload["resolution"]))) {
+		case "2k", "4k":
+			payload["resolution"] = "1080P"
+		}
+		if strings.EqualFold(strings.TrimSpace(toStringSafe(payload["aspect_ratio"])), "auto") {
+			payload["aspect_ratio"] = "adaptive"
+		}
+		if !isEmptyValue(payload["duration"]) {
+			duration := normalizeAPIMartInt(payload["duration"])
+			if duration != -1 {
+				if duration < 2 {
+					duration = 2
+				} else if duration > 45 {
+					duration = 45
+				}
+			}
+			payload["duration"] = duration
+		}
+	}
 	if model == "minimax-h3" {
 		switch toStringSafe(payload["resolution"]) {
 		case "480p", "720p", "768p":
@@ -868,7 +899,7 @@ func applyAPIMartVideoGenerateAudioInput(payload map[string]any, modelName strin
 		payload["generate_audio"] = enabled
 	case strings.Contains(model, "seedance-1-5"):
 		payload["audio"] = enabled
-	case model == "wan2-6", model == "wan2-6-i2v-flash", model == "wan3-0-video", model == "wan3-0-video-prime":
+	case model == "wan2-6", model == "wan2-6-i2v-flash", model == "wan3-0-video", model == "wan3-0-video-prime", model == "happywan", model == "happywan-prime":
 		payload["audio"] = enabled
 	case strings.Contains(model, "kling-v3-omni"):
 		if isEmptyValue(payload["video_list"]) {
@@ -918,6 +949,14 @@ func clearAPIMartConflictingReferences(payload map[string]any, modelName string)
 		delete(payload, "audio_urls")
 		delete(payload, "audio_url")
 		payload["generation_type"] = "frame"
+	}
+	if (model == "happywan" || model == "happywan-prime") && hasAPIMartFirstLastImageRole(payload) {
+		delete(payload, "image_urls")
+		delete(payload, "video_urls")
+		delete(payload, "audio_urls")
+		delete(payload, "audio_url")
+		delete(payload, "generation_type")
+		delete(payload, "omni_reference_task_type")
 	}
 	if (strings.Contains(model, "wan2-7") || strings.Contains(model, "wan2.7")) && !strings.Contains(model, "r2v") && !strings.Contains(model, "videoedit") && !isEmptyValue(payload["video_urls"]) {
 		delete(payload, "audio_url")
@@ -1503,7 +1542,7 @@ func shouldPreferAPIMartConfiguredImageField(config apimartInputConfig, sourceKe
 		return false
 	}
 	switch sourceKey {
-	case "image", "image_url", "input_url", "input_reference", "input_reference[]", "reference_image", "reference_image_url":
+	case "image", "image[]", "image_url", "input_url", "input_reference", "input_reference[]", "reference_image", "reference_image_url":
 		return true
 	default:
 		return false
@@ -1558,7 +1597,7 @@ func clearAPIMartUnusedReferences(payload map[string]any, config apimartInputCon
 
 func apimartReferenceAliasKeys() []string {
 	return []string{
-		"image", "images", "image_url", "image_urls", "input_url", "input_urls", "input_reference", "input_reference[]", "image_input",
+		"image", "image[]", "images", "image_url", "image_urls", "input_url", "input_urls", "input_reference", "input_reference[]", "image_input",
 		"reference_image", "reference_images", "reference_image_url", "reference_image_urls", "first_frame_url", "first_frame_image", "last_frame_url", "last_frame_image",
 		"video", "videos", "video_url", "video_urls", "input_video_url", "input_video_urls", "video_reference", "video_reference[]", "reference_video_url", "reference_video_urls",
 		"audio", "audios", "audio_url", "audio_urls", "input_audio_url", "input_audio_urls", "audio_reference", "audio_reference[]", "reference_audio_url", "reference_audio_urls",
@@ -1669,7 +1708,7 @@ func isAPIMartAudioReferenceSource(sourceKey string, values []string) bool {
 
 func isAPIMartImageReferenceSource(sourceKey string, values []string) bool {
 	switch sourceKey {
-	case "image", "images", "image_url", "image_urls", "input_url", "input_urls", "input_reference", "input_reference[]", "image_input", "reference_image", "reference_images", "reference_image_url", "reference_image_urls", "first_frame_url", "first_frame_image", "last_frame_url", "last_frame_image":
+	case "image", "image[]", "images", "image_url", "image_urls", "input_url", "input_urls", "input_reference", "input_reference[]", "image_input", "reference_image", "reference_images", "reference_image_url", "reference_image_urls", "first_frame_url", "first_frame_image", "last_frame_url", "last_frame_image":
 		return true
 	}
 	for _, value := range values {

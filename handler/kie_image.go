@@ -219,6 +219,7 @@ func kieReferenceAliasKeys() []string {
 func kieImageReferenceAliasKeys() []string {
 	return []string{
 		"image",
+		"image[]",
 		"images",
 		"image_url",
 		"image_urls",
@@ -351,7 +352,7 @@ func shouldPreferKIEConfiguredImageField(config kieInputConfig, sourceKey string
 		return false
 	}
 	switch sourceKey {
-	case "image", "images", "image_url", "input_url", "input_reference", "input_reference[]", "reference_image", "reference_image_url":
+	case "image", "image[]", "images", "image_url", "input_url", "input_reference", "input_reference[]", "reference_image", "reference_image_url":
 		return true
 	default:
 		return false
@@ -529,7 +530,7 @@ func inferKIEImageReferenceField(sourceKey string) string {
 		return "end_image_url"
 	case "tail_image_url":
 		return "tail_image_url"
-	case "image", "image_url", "input_url":
+	case "image", "image[]", "image_url", "input_url":
 		return "image_url"
 	default:
 		return ""

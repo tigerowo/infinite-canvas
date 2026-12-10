@@ -122,11 +122,20 @@ export function translationAuthoringPrompt(models: string[] = [], baseUrl = "") 
 }
 
 // 只读取静态模型名称；保存校验不运行用户的请求表达式或响应函数。
-const translationProgramsCache = new Map<string, Record<string, string>>();
+const translationUIFieldSet = new Set(["firstFrame", "lastFrame", "generateAudio", "audios"]);
+const translationParsedCache = new Map<string, { programs: Record<string, string>; fields: Record<string, string[]> }>();
+
+export async function translationModelFields(source: string): Promise<Record<string, string[]>> {
+    return (await parseTranslationSource(source)).fields;
+}
 
 export async function translationPrograms(source: string): Promise<Record<string, string>> {
-    if (!source.trim()) return {};
-    const cached = translationProgramsCache.get(source);
+    return (await parseTranslationSource(source)).programs;
+}
+
+async function parseTranslationSource(source: string): Promise<{ programs: Record<string, string>; fields: Record<string, string[]> }> {
+    if (!source.trim()) return { programs: {}, fields: {} };
+    const cached = translationParsedCache.get(source);
     if (cached) return cached;
     new Function(...translationVariableNames, `"use strict"; return (${source}\n);`);
     const { javascriptLanguage } = await import("@codemirror/lang-javascript");
@@ -175,7 +184,20 @@ export async function translationPrograms(source: string): Promise<Record<string
         if (requests.some((request) => !request.getChild("ObjectExpression"))) throw new Error(`模型 ${name} 的请求必须是配置对象`);
         if (new Set(rule.getChildren("Property").map(key)).size !== rule.getChildren("Property").length) throw new Error(`模型 ${name} 的配置字段不能重复`);
         validatePoll(rule.getChildren("Property").find((field) => key(field) === "poll"));
-        return { name, configured: requests.length === 1, rule: text.slice(rule.from, rule.to) };
+        const used = new Set<string>();
+        if (requests.length === 1) {
+            tree.iterate({
+                from: requests[0]!.from,
+                to: requests[0]!.to,
+                enter(node) {
+                    if (node.name === "VariableName" || (node.name === "PropertyDefinition" && !node.node.parent?.getChild(":"))) {
+                        const variable = text.slice(node.from, node.to);
+                        if (translationUIFieldSet.has(variable)) used.add(variable);
+                    }
+                },
+            });
+        }
+        return { name, configured: requests.length === 1, rule: text.slice(rule.from, rule.to), fields: [...used].sort() };
     });
     if (new Set(entries.map((item) => item.name)).size !== entries.length) throw new Error("模型名称不能重复");
     const fragment = (name: string, fallback: string) => {
@@ -184,7 +206,9 @@ export async function translationPrograms(source: string): Promise<Record<string
         return value ? text.slice(value.from, value.to) : fallback;
     };
     const programs = Object.fromEntries(entries.filter((item) => item.configured).map((item) => [item.name, `({headers:(${fragment("headers", "{}")}),poll:(${fragment("poll", "false")}),rule:(${item.rule})})`]));
-    if (translationProgramsCache.size >= 32) translationProgramsCache.delete(translationProgramsCache.keys().next().value!);
-    translationProgramsCache.set(source, programs);
-    return programs;
+    const modelFields = Object.fromEntries(entries.filter((item) => item.configured && item.fields.length).map((item) => [item.name, item.fields]));
+    const parsed = { programs, fields: modelFields };
+    if (translationParsedCache.size >= 32) translationParsedCache.delete(translationParsedCache.keys().next().value!);
+    translationParsedCache.set(source, parsed);
+    return parsed;
 }

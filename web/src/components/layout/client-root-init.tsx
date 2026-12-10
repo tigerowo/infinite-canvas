@@ -45,6 +45,9 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     useEffect(() => {
         if (!isLoginPage) void hydrateUser();
     }, [hydrateUser, isLoginPage]);
+    useEffect(() => {
+        if (!isLoginPage) void useChannelTranslationStore.getState().load(user?.id || "guest");
+    }, [isLoginPage, user?.id]);
 
 	useEffect(() => {
 		if (!token || adminRemoteTokenRef.current === token) return;

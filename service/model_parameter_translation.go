@@ -33,10 +33,17 @@ var parameterTranslationVariables = []string{
 	"videos", "audios", "firstFrame", "lastFrame", "voice", "audioFormat", "speed", "instructions",
 }
 var parameterTranslationMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+var parameterTranslationUIFields = []string{"firstFrame", "lastFrame", "generateAudio", "audios"}
+
+type compiledParameterTranslation struct {
+	programs map[string]*goja.Program
+	fields   map[string][]string
+}
+
 var parameterTranslationCache = struct {
 	sync.Mutex
-	items map[string]map[string]*goja.Program
-}{items: map[string]map[string]*goja.Program{}}
+	items map[string]compiledParameterTranslation
+}{items: map[string]compiledParameterTranslation{}}
 
 // 解析配置仅用于校验和匹配，不执行用户表达式。空模型块保持系统默认调用。
 func ParameterTranslationModels(source string) ([]string, error) {
@@ -52,9 +59,25 @@ func ParameterTranslationModels(source string) ([]string, error) {
 	return models, nil
 }
 
+func ParameterTranslationFields(source string) (map[string][]string, error) {
+	compiled, err := compileParameterTranslation(source)
+	if err != nil {
+		return nil, err
+	}
+	return compiled.fields, nil
+}
+
 func parameterTranslationPrograms(source string) (map[string]*goja.Program, error) {
+	compiled, err := compileParameterTranslation(source)
+	if err != nil {
+		return nil, err
+	}
+	return compiled.programs, nil
+}
+
+func compileParameterTranslation(source string) (compiledParameterTranslation, error) {
 	if strings.TrimSpace(source) == "" {
-		return nil, nil
+		return compiledParameterTranslation{}, nil
 	}
 	parameterTranslationCache.Lock()
 	defer parameterTranslationCache.Unlock()
@@ -64,22 +87,22 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 	text := "(" + source + "\n)"
 	parsed, err := parser.ParseFile(nil, "自定传参转译", text, 0)
 	if err != nil {
-		return nil, fmt.Errorf("自定传参转译语法错误：%w", err)
+		return compiledParameterTranslation{}, fmt.Errorf("自定传参转译语法错误：%w", err)
 	}
 	if len(parsed.Body) != 1 {
-		return nil, errors.New("渠道配置必须是一份对象")
+		return compiledParameterTranslation{}, errors.New("渠道配置必须是一份对象")
 	}
 	statement, ok := parsed.Body[0].(*ast.ExpressionStatement)
 	if !ok {
-		return nil, errors.New("渠道配置必须是一份对象")
+		return compiledParameterTranslation{}, errors.New("渠道配置必须是一份对象")
 	}
 	root, ok := statement.Expression.(*ast.ObjectLiteral)
 	if !ok {
-		return nil, errors.New("渠道配置必须是一份对象")
+		return compiledParameterTranslation{}, errors.New("渠道配置必须是一份对象")
 	}
 	fields, err := parameterTranslationProperties(root)
 	if err != nil {
-		return nil, err
+		return compiledParameterTranslation{}, err
 	}
 	validatePoll := func(expression ast.Expression) error {
 		if expression == nil {
@@ -96,20 +119,20 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 		return err
 	}
 	if err := validatePoll(fields["poll"]); err != nil {
-		return nil, err
+		return compiledParameterTranslation{}, err
 	}
 	for name := range fields {
 		if name != "models" && name != "headers" && name != "poll" {
-			return nil, fmt.Errorf("不支持的渠道配置字段：%s", name)
+			return compiledParameterTranslation{}, fmt.Errorf("不支持的渠道配置字段：%s", name)
 		}
 	}
 	models, ok := fields["models"].(*ast.ObjectLiteral)
 	if !ok {
-		return nil, errors.New("请在 models 中逐个填写模型配置")
+		return compiledParameterTranslation{}, errors.New("请在 models 中逐个填写模型配置")
 	}
 	rules, err := parameterTranslationProperties(models)
 	if err != nil {
-		return nil, err
+		return compiledParameterTranslation{}, err
 	}
 	fragment := func(expression ast.Expression, fallback string) string {
 		if expression == nil {
@@ -118,40 +141,53 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 		return text[int(expression.Idx0())-1 : int(expression.Idx1())-1]
 	}
 	programs := map[string]*goja.Program{}
+	modelFields := map[string][]string{}
 	for name, expression := range rules {
 		rule, ok := expression.(*ast.ObjectLiteral)
 		if !ok || strings.TrimSpace(name) == "" {
-			return nil, errors.New("每个模型必须有明确名称和配置对象")
+			return compiledParameterTranslation{}, errors.New("每个模型必须有明确名称和配置对象")
 		}
 		if len(rule.Value) == 0 {
 			continue
 		}
 		items, err := parameterTranslationProperties(rule)
 		if err != nil {
-			return nil, err
+			return compiledParameterTranslation{}, err
 		}
 		if err := validatePoll(items["poll"]); err != nil {
-			return nil, err
+			return compiledParameterTranslation{}, err
 		}
 		requests := 0
+		var requestNode ast.Expression
 		for _, method := range parameterTranslationMethods {
 			if request, present := items[method]; present {
 				requests++
+				requestNode = request
 				if _, ok := request.(*ast.ObjectLiteral); !ok {
-					return nil, fmt.Errorf("模型 %s 的请求必须是配置对象", name)
+					return compiledParameterTranslation{}, fmt.Errorf("模型 %s 的请求必须是配置对象", name)
 				}
 			}
 		}
 		if requests != 1 {
-			return nil, fmt.Errorf("模型 %s 必须填写且仅填写一种请求方法", name)
+			return compiledParameterTranslation{}, fmt.Errorf("模型 %s 必须填写且仅填写一种请求方法", name)
 		}
 		// 只求值当前模型，其他媒体模型的表达式不会因本次缺少其参数而执行。
 		code := fmt.Sprintf("({headers:(%s),poll:(%s),rule:(%s)})", fragment(fields["headers"], "{}"), fragment(fields["poll"], "false"), fragment(expression, "{}"))
 		program, err := goja.Compile("自定传参转译", code, true)
 		if err != nil {
-			return nil, err
+			return compiledParameterTranslation{}, err
 		}
 		programs[name] = program
+		found := map[string]bool{}
+		collectParameterTranslationFields(requestNode, found)
+		if len(found) > 0 {
+			used := make([]string, 0, len(found))
+			for field := range found {
+				used = append(used, field)
+			}
+			sort.Strings(used)
+			modelFields[name] = used
+		}
 	}
 	if len(parameterTranslationCache.items) >= 32 {
 		for key := range parameterTranslationCache.items {
@@ -159,8 +195,61 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 			break
 		}
 	}
-	parameterTranslationCache.items[source] = programs
-	return programs, nil
+	compiled := compiledParameterTranslation{programs: programs, fields: modelFields}
+	parameterTranslationCache.items[source] = compiled
+	return compiled, nil
+}
+
+func collectParameterTranslationFields(node any, found map[string]bool) {
+	if node == nil {
+		return
+	}
+	switch typed := node.(type) {
+	case *ast.Identifier:
+		if typed != nil && slices.Contains(parameterTranslationUIFields, typed.Name.String()) {
+			found[typed.Name.String()] = true
+		}
+		return
+	case ast.Identifier:
+		if slices.Contains(parameterTranslationUIFields, typed.Name.String()) {
+			found[typed.Name.String()] = true
+		}
+		return
+	case *ast.PropertyKeyed:
+		if typed == nil {
+			return
+		}
+		if typed.Computed {
+			collectParameterTranslationFields(typed.Key, found)
+		}
+		collectParameterTranslationFields(typed.Value, found)
+		return
+	case *ast.DotExpression:
+		if typed == nil {
+			return
+		}
+		collectParameterTranslationFields(typed.Left, found)
+		return
+	}
+	value := reflect.ValueOf(node)
+	if value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return
+		}
+		value = value.Elem()
+	}
+	switch value.Kind() {
+	case reflect.Struct:
+		for index := 0; index < value.NumField(); index++ {
+			if field := value.Field(index); field.CanInterface() {
+				collectParameterTranslationFields(field.Interface(), found)
+			}
+		}
+	case reflect.Slice:
+		for index := 0; index < value.Len(); index++ {
+			collectParameterTranslationFields(value.Index(index).Interface(), found)
+		}
+	}
 }
 
 func parameterTranslationProperties(object *ast.ObjectLiteral) (map[string]ast.Expression, error) {

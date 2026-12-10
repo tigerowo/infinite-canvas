@@ -18,6 +18,7 @@ import { miniMaxTtsVoiceOptions } from "@/lib/minimax-tts-voices";
 import { isUCloudAudioConfig, normalizeUCloudTtsLanguage } from "@/services/api/ucloud";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { AiConfig } from "@/stores/use-config-store";
+import { useTranslationModelFields } from "@/stores/use-channel-translation-store";
 import { ResourceSinglePicker, type CanvasVideoResourceOption } from "./canvas-video-settings-popover";
 import type { CanvasNodeMetadata } from "../types";
 
@@ -62,8 +63,10 @@ export function CanvasAudioSettingsPopover({ config, onConfigChange, resourceOpt
     }, [open]);
 
     const audioOptions = useMemo(() => resourceOptions.filter((item) => item.kind === "audio"), [resourceOptions]);
-    const ucloud = isUCloudAudioConfig(config);
-    const cloneAudioNodeId = ucloud
+    const model = config.model || config.audioModel || "";
+    const translationFields = useTranslationModelFields(config, model, "audio");
+    const optionalAudioRef = isUCloudAudioConfig(config, model) || translationFields.includes("audios");
+    const cloneAudioNodeId = optionalAudioRef
         ? (metadata?.referenceAudioNodeId === "" ? "" : validCloneAudioNodeId(metadata?.referenceAudioNodeId, audioOptions))
         : validCloneAudioNodeId(isAutoDLConfig(config) ? metadata?.referenceAudioNodeId : metadata?.mimoVoiceCloneAudioNodeId, audioOptions);
     const panel = open && buttonRect ? <AudioSettingsPortal buttonRect={buttonRect} panelRef={panelRef} placement={placement} theme={theme} config={config} onConfigChange={onConfigChange} audioOptions={audioOptions} cloneAudioNodeId={cloneAudioNodeId} onMetadataChange={onMetadataChange} /> : null;
@@ -102,21 +105,22 @@ function AudioSettingsPortal({ buttonRect, panelRef, placement, theme, config, o
         color: theme.node.text,
     } as const;
     const model = config.model || config.audioModel || "";
-    const ucloud = isUCloudAudioConfig(config, model);
+    const translationFields = useTranslationModelFields(config, model, "audio");
+    const optionalAudioRef = isUCloudAudioConfig(config, model) || translationFields.includes("audios");
 
     return createPortal(
         <div ref={panelRef} className="canvas-image-settings-popover" style={style} onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
             <div className="space-y-4">
                 <div className="text-lg font-semibold">音频设置</div>
-                {isMimoVoiceCloneModel(model) || isAutoDLConfig(config, model) || ucloud ? (
+                {isMimoVoiceCloneModel(model) || isAutoDLConfig(config, model) || optionalAudioRef ? (
                     <ResourceSinglePicker
                         label="参考音频"
                         value={cloneAudioNodeId}
                         options={audioOptions}
-                        placeholder={ucloud ? "不指定（使用音色）" : "请选择音频节点"}
+                        placeholder={optionalAudioRef ? "不指定（使用音色）" : "请选择音频节点"}
                         emptyText={audioOptions.length ? "请选择已连接音频" : "暂无已连接音频节点"}
                         theme={theme}
-                        onChange={(value) => onMetadataChange?.(ucloud ? { referenceAudioNodeId: value } : isAutoDLConfig(config, model) ? { referenceAudioNodeId: value || undefined } : { mimoVoiceCloneAudioNodeId: value || undefined })}
+                        onChange={(value) => onMetadataChange?.(optionalAudioRef ? { referenceAudioNodeId: value } : isAutoDLConfig(config, model) ? { referenceAudioNodeId: value || undefined } : { mimoVoiceCloneAudioNodeId: value || undefined })}
                     />
                 ) : null}
                 <AudioSettingsPanel config={config} onConfigChange={onConfigChange} theme={theme} showTitle={false} className="space-y-4" />

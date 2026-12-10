@@ -227,6 +227,7 @@ export type AdminModelCost = {
 
 export type AdminPublicModelChannelInfo = {
 	parameterTranslationModels?: string[];
+	parameterTranslationFields?: Record<string, string[]>;
     id: string;
     protocol: AdminModelChannel["protocol"];
     name: string;

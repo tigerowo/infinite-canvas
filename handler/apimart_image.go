@@ -217,6 +217,7 @@ func apimartImageReferenceExcluded(modelName string) bool {
 func clearAPIMartImageReferenceFields(payload map[string]any) {
 	for _, key := range []string{
 		"image",
+		"image[]",
 		"images",
 		"image_url",
 		"image_urls",

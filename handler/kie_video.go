@@ -211,7 +211,7 @@ func isKIERequestWrapperField(key string) bool {
 func isKIEExplicitInputField(key string) bool {
 	switch key {
 	case "prompt", "size", "ratio", "aspect_ratio", "image_size", "seconds", "duration", "resolution", "image_resolution", "n", "num_images", "max_images",
-		"image", "images", "image_url", "image_urls", "input_url", "input_urls", "input_reference", "input_reference[]", "image_input", "reference_image", "reference_images", "reference_image_url", "reference_image_urls", "mask_url", "first_frame_url", "last_frame_url", "end_image_url", "tail_image_url":
+		"image", "image[]", "images", "image_url", "image_urls", "input_url", "input_urls", "input_reference", "input_reference[]", "image_input", "reference_image", "reference_images", "reference_image_url", "reference_image_urls", "mask_url", "first_frame_url", "last_frame_url", "end_image_url", "tail_image_url":
 		return true
 	case "video", "videos", "video_url", "video_urls", "input_video_url", "input_video_urls", "first_clip_url", "reference_video", "reference_videos", "reference_video_url", "reference_video_urls":
 		return true
@@ -1341,6 +1341,7 @@ func hasKIEImageInput(payload map[string]any) bool {
 		"first_frame_image",
 		"last_frame_image",
 		"image",
+		"image[]",
 		"images",
 	}
 
