@@ -14,3 +14,7 @@ description: 当前已接入同步逻辑的第三方提示词仓库
 | https://github.com/YouMind-OpenLab/awesome-gpt-image-2 | 已实现同步逻辑 |
 | https://github.com/YouMind-OpenLab/awesome-nano-banana-pro-prompts | 已实现同步逻辑 |
 | https://github.com/davidwuw0811-boop/awesome-gpt-image2-prompts | 已实现同步逻辑 |
+
+## 自定义提示词源
+
+除内置仓库外，管理员可在后台「提示词管理 -> 提示词源」中开关内置源或新增自定义手工分类 / 远程 JSON 源（支持可选字段映射 JSON）；未登录用户可在「模型与配置 -> 提示词源」中控制站点源本地显示开关并添加本地 JSON 源（缓存在浏览器 `localforage`，登录后按站点后端展示）。

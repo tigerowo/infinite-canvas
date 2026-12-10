@@ -56,6 +56,7 @@ func parseQuery(r *http.Request) model.Query {
 		Date:     q.Get("date"),
 		Tags:     q["tag"],
 		Category: q.Get("category"),
+		Exclude:  q["exclude"],
 		Type:     q.Get("type"),
 		Page:     page,
 		PageSize: pageSize,

@@ -5,12 +5,13 @@ description: settings 表中 public 和 private 配置结构说明
 
 # 系统配置数据结构
 
-系统配置保存在 `settings` 表中，目前只使用两行：
+系统配置保存在 `settings` 表中，目前使用以下 key：
 
 | key | 说明 |
 | --- | --- |
 | `public` | 公开配置，前端可以读取 |
 | `private` | 私有配置，只给后端和管理员使用 |
+| `prompt-sources` | 提示词源配置，保存内置源停用列表（`disabledBuiltIn`）与自定义提示词源（`customSources`） |
 
 ## public.value
 

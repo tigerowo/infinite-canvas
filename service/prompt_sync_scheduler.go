@@ -50,7 +50,7 @@ func RefreshPromptSyncScheduler() {
 
 func SyncRemotePromptCategories() {
 	for _, category := range repository.PromptCategories() {
-		if !category.Remote {
+		if !category.Remote || !category.Enabled {
 			continue
 		}
 		log.Printf("scheduled prompt sync start category=%s", category.Category)

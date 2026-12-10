@@ -27,6 +27,12 @@ export default function PromptsPage() {
     const masonryItems = useMemo(() => promptItems.map((item) => ({ key: item.id, data: item })), [promptItems]);
 
     useEffect(() => {
+        if (query.isSuccess && selectedCategory !== ALL_PROMPTS_OPTION && !promptCategoryOptions.includes(selectedCategory)) {
+            setSelectedCategory(ALL_PROMPTS_OPTION);
+        }
+    }, [promptCategoryOptions, query.isSuccess, selectedCategory]);
+
+    useEffect(() => {
         if (query.isError) {
             message.error(query.error instanceof Error ? query.error.message : "获取提示词失败");
         }

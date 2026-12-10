@@ -16,7 +16,9 @@ import { fetchAssetLibrary, type AssetLibraryItem } from "@/services/api/assets"
 import { fetchPrompts, type Prompt } from "@/services/api/prompts";
 import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { useLocalPromptSourceStore } from "@/stores/use-local-prompt-source-store";
 import { useThemeStore } from "@/stores/use-theme-store";
+import { useUserStore } from "@/stores/use-user-store";
 
 import { CanvasNodeType, type CanvasNodeData } from "../types";
 import { isCanvasImageNodeType } from "../utils/canvas-panorama";
@@ -441,15 +443,28 @@ function libraryPayload(asset: AssetLibraryItem): InsertAssetPayload {
 
 const CanvasPromptsTab = memo(function CanvasPromptsTab({ theme, onInsert }: { theme: CanvasTheme; onInsert: (payload: InsertAssetPayload) => void }) {
     const copyText = useCopyText();
+    const isLoggedIn = useUserStore((s) => Boolean(s.token && s.user));
+    const isUserReady = useUserStore((s) => s.isReady);
+    const hasHydrated = useLocalPromptSourceStore((s) => s.hasHydrated);
+    const hiddenBuiltIn = useLocalPromptSourceStore((s) => s.hiddenBuiltIn);
+    const customSources = useLocalPromptSourceStore((s) => s.customSources);
+    const cachedItems = useLocalPromptSourceStore((s) => s.cachedItems);
+    const ready = isUserReady && (isLoggedIn || hasHydrated);
+    const exclude = isLoggedIn ? [] : hiddenBuiltIn;
+    const localSources = useMemo(() => (isLoggedIn ? [] : customSources.filter((s) => s.enabled)), [customSources, isLoggedIn]);
     const [keyword, setKeyword] = useState("");
     const [expanded, setExpanded] = useState<Record<string, boolean>>({ system: true });
     const [detail, setDetail] = useState<Prompt | null>(null);
     const categoryQuery = useQuery({
-        queryKey: ["canvas-side-prompt-categories"],
-        queryFn: () => fetchPrompts({ page: 1, pageSize: 1 }),
+        queryKey: ["canvas-side-prompt-categories", isLoggedIn, exclude],
+        queryFn: () => fetchPrompts({ exclude, page: 1, pageSize: 1 }),
+        enabled: ready,
         retry: false,
     });
-    const categories = useMemo(() => ["system", ...(categoryQuery.data?.categories.filter((category) => category !== "system") || [])], [categoryQuery.data?.categories]);
+    const remoteCategories = useMemo(() => {
+        const list = categoryQuery.data?.categories || [];
+        return list.includes("system") ? ["system", ...list.filter((c) => c !== "system")] : list;
+    }, [categoryQuery.data?.categories]);
 
     return (
         <div className="flex h-full flex-col">
@@ -457,11 +472,16 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ theme, onInsert }: { t
                 <Input size="small" allowClear prefix={<Search className="size-3.5 text-stone-400" />} placeholder="搜索提示词" value={keyword} onChange={(event) => setKeyword(event.target.value)} />
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-                {categoryQuery.isLoading ? <div className="flex justify-center pt-16"><Spin size="small" /></div> : (
+                {!ready || categoryQuery.isLoading ? <div className="flex justify-center pt-16"><Spin size="small" /></div> : (
                     <div className="space-y-2">
-                        {categories.map((category) => {
+                        {remoteCategories.map((category) => {
                             const opened = Boolean(expanded[category]) || Boolean(keyword.trim());
                             return <PromptGroup key={category} category={category} keyword={keyword} open={opened} theme={theme} onToggle={() => setExpanded((current) => ({ ...current, [category]: !current[category] }))} onView={setDetail} onInsert={onInsert} />;
+                        })}
+                        {localSources.map((source) => {
+                            const key = `local:${source.id}`;
+                            const opened = Boolean(expanded[key]) || Boolean(keyword.trim());
+                            return <PromptGroup key={key} category={source.name} localItems={cachedItems[source.id] || []} keyword={keyword} open={opened} theme={theme} onToggle={() => setExpanded((current) => ({ ...current, [key]: !current[key] }))} onView={setDetail} onInsert={onInsert} />;
                         })}
                     </div>
                 )}
@@ -485,32 +505,32 @@ async function fetchPromptCategory(category: string) {
     return [...first.items, ...pages.flatMap((page) => page.items)];
 }
 
-function PromptGroup({ category, keyword, open, theme, onToggle, onView, onInsert }: { category: string; keyword: string; open: boolean; theme: CanvasTheme; onToggle: () => void; onView: (prompt: Prompt) => void; onInsert: (payload: InsertAssetPayload) => void }) {
+function PromptGroup({ category, localItems, keyword, open, theme, onToggle, onView, onInsert }: { category: string; localItems?: Prompt[]; keyword: string; open: boolean; theme: CanvasTheme; onToggle: () => void; onView: (prompt: Prompt) => void; onInsert: (payload: InsertAssetPayload) => void }) {
     const label = category === "system" ? "系统提示词" : category;
     const query = useQuery({
         queryKey: ["canvas-side-prompt-category", category],
         queryFn: () => fetchPromptCategory(category),
-        enabled: open,
+        enabled: open && !localItems,
         staleTime: PROMPT_CACHE_TIME,
         gcTime: PROMPT_CACHE_TIME,
         retry: false,
     });
     const items = useMemo(() => {
         const queryText = keyword.trim().toLowerCase();
-        const cachedItems = query.data || [];
+        const cachedItems = localItems ?? (query.data || []);
         return queryText ? cachedItems.filter((item) => [item.title, item.prompt].join(" ").toLowerCase().includes(queryText)) : cachedItems;
-    }, [keyword, query.data]);
+    }, [keyword, localItems, query.data]);
     return (
         <div>
             <button type="button" onClick={onToggle} className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left text-xs font-semibold opacity-75 transition hover:opacity-100">
                 <ChevronRight className={cn("size-3.5 transition-transform", open && "rotate-90")} />
                 <BookOpen className="size-3.5" />
                 <span className="min-w-0 flex-1 truncate">{label}</span>
-                {query.isSuccess && (category === "system" || open) ? <span className="opacity-50">{items.length}</span> : null}
+                {(localItems || (query.isSuccess && (category === "system" || open))) ? <span className="opacity-50">{items.length}</span> : null}
             </button>
             {open ? (
                 <div className="space-y-1.5 px-1 pb-2 pt-1">
-                    {query.isLoading ? <div className="flex justify-center py-6"><Spin size="small" /></div> : query.isError ? (
+                    {!localItems && query.isLoading ? <div className="flex justify-center py-6"><Spin size="small" /></div> : !localItems && query.isError ? (
                         <button type="button" onClick={() => void query.refetch()} className="block w-full py-4 text-center text-xs text-red-500 opacity-80 transition hover:opacity-100">
                             加载失败，点击重试
                         </button>

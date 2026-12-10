@@ -24,10 +24,20 @@ type PromptList struct {
 
 // PromptCategory 提示词分类。
 type PromptCategory struct {
-	Category    string `json:"category" gorm:"primaryKey"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	GithubURL   string `json:"githubUrl"`
-	Remote      bool   `json:"remote"`
-	UpdatedAt   string `json:"updatedAt"`
+	Category    string            `json:"category" gorm:"primaryKey"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	GithubURL   string            `json:"githubUrl"`
+	SourceURL   string            `json:"sourceUrl,omitempty"`
+	FieldMap    map[string]string `json:"fieldMap,omitempty"`
+	Remote      bool              `json:"remote"`
+	BuiltIn     bool              `json:"builtIn"`
+	Enabled     bool              `json:"enabled"`
+	UpdatedAt   string            `json:"updatedAt"`
+}
+
+// PromptSourcesConfig settings 表中 prompt-sources 的存储结构。
+type PromptSourcesConfig struct {
+	DisabledBuiltIn []string         `json:"disabledBuiltIn"`
+	CustomSources   []PromptCategory `json:"customSources"`
 }

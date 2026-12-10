@@ -15,6 +15,12 @@ export function PromptSelectDialog({ open, onOpenChange, onSelect }: { open: boo
     const [selectedTags, setSelectedTags] = useState<string[]>([]);
     const [selectedCategory, setSelectedCategory] = useState(ALL_PROMPTS_OPTION);
     const { query, items, tags: promptTags, categories: promptCategories } = usePromptList({ keyword, tags: selectedTags, category: selectedCategory, enabled: open });
+
+    useEffect(() => {
+        if (query.isSuccess && selectedCategory !== ALL_PROMPTS_OPTION && !promptCategories.includes(selectedCategory)) {
+            setSelectedCategory(ALL_PROMPTS_OPTION);
+        }
+    }, [promptCategories, query.isSuccess, selectedCategory]);
     const toggleTag = (tag: string) => {
         if (tag === ALL_PROMPTS_OPTION) return setSelectedTags([]);
         setSelectedTags((items) => (items.includes(tag) ? items.filter((item) => item !== tag) : [...items, tag]));

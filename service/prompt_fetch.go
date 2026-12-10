@@ -3,8 +3,10 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -73,7 +75,18 @@ func SyncPromptCategory(category string) ([]model.PromptCategory, error) {
 		if item.Category != category {
 			continue
 		}
-		items, err := buildPromptCategory(item.Category)
+		var (
+			items []model.Prompt
+			err   error
+		)
+		if strings.TrimSpace(item.SourceURL) != "" {
+			items, err = buildJSONPrompts(item)
+			if err == nil && len(items) == 0 {
+				return nil, safeMessageError{message: "未解析到有效提示词，请检查 JSON 数据或字段映射"}
+			}
+		} else {
+			items, err = buildPromptCategory(item.Category)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -625,4 +638,150 @@ func leftPad(value int) string {
 	}
 	text := "000" + strconv.Itoa(value)
 	return text[len(text)-3:]
+}
+
+var jsonTagSplitter = regexp.MustCompile(`\s*[,，/|、]\s*`)
+
+func buildJSONPrompts(source model.PromptCategory) ([]model.Prompt, error) {
+	rawURL := strings.TrimSpace(source.SourceURL)
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		return nil, safeMessageError{message: "JSON 地址必须以 http:// 或 https:// 开头"}
+	}
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Get(rawURL)
+	if err != nil {
+		return nil, safeMessageError{message: "拉取失败：" + err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, safeMessageError{message: fmt.Sprintf("拉取失败（HTTP %d）", resp.StatusCode)}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	if err != nil {
+		return nil, safeMessageError{message: "读取响应失败"}
+	}
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return nil, safeMessageError{message: "JSON 解析失败"}
+	}
+	fm := source.FieldMap
+	listAny := decoded
+	if path := strings.TrimSpace(fm["listPath"]); path != "" {
+		listAny = jsonValueByPath(decoded, path)
+	}
+	rows, ok := listAny.([]any)
+	if !ok {
+		return nil, safeMessageError{message: "JSON 格式错误：未找到数组节点（对象根节点请配置 listPath）"}
+	}
+	seen := map[string]bool{}
+	items := make([]model.Prompt, 0, len(rows))
+	for idx, row := range rows {
+		title := pickJSONString(row, fm["title"], "title", "title_cn", "title_en", "name")
+		promptText := pickJSONString(row, fm["prompt"], "prompt", "text", "content")
+		if title == "" || promptText == "" {
+			continue
+		}
+		rawID := pickJSONString(row, "", "id")
+		if rawID == "" {
+			rawID = leftPad(idx + 1)
+		}
+		id := source.Category + "-" + rawID
+		if seen[id] {
+			id = fmt.Sprintf("%s-%s-%d", source.Category, rawID, idx+1)
+		}
+		seen[id] = true
+		cover := resolveURL(rawURL, pickJSONString(row, fm["coverUrl"], "coverUrl", "cover_url", "image", "primary_image_url"))
+		preview := pickJSONString(row, fm["preview"], "preview", "description", "note")
+		if preview == "" && cover != "" {
+			preview = markdownPreview([]string{cover})
+		}
+		createdAt := normalizePromptTime(pickJSONString(row, fm["createdAt"], "createdAt", "created_at", "added_at"))
+		updatedAt := normalizePromptTime(pickJSONString(row, "", "updatedAt", "updated_at"))
+		if createdAt == "" {
+			createdAt = updatedAt
+		}
+		if updatedAt == "" {
+			updatedAt = createdAt
+		}
+		items = append(items, model.Prompt{
+			ID: id, Title: title, CoverURL: cover, Prompt: promptText,
+			Tags: pickJSONTags(row, fm["tags"], "tags", "category_cn", "category"),
+			Category: source.Category, Preview: preview, CreatedAt: createdAt, UpdatedAt: updatedAt,
+		})
+	}
+	return items, nil
+}
+
+func jsonValueByPath(root any, path string) any {
+	cur := root
+	for _, part := range strings.Split(strings.TrimSpace(path), ".") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = m[part]
+	}
+	return cur
+}
+
+func pickJSONString(row any, keys ...string) string {
+	for _, key := range keys {
+		if strings.TrimSpace(key) == "" {
+			continue
+		}
+		switch v := jsonValueByPath(row, key).(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		case float64:
+			return strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	}
+	return ""
+}
+
+func pickJSONTags(row any, keys ...string) []string {
+	for _, key := range keys {
+		if strings.TrimSpace(key) == "" {
+			continue
+		}
+		switch v := jsonValueByPath(row, key).(type) {
+		case []any:
+			out := make([]string, 0, len(v))
+			for _, item := range v {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		case string:
+			out := []string{}
+			for _, item := range jsonTagSplitter.Split(strings.TrimSpace(v), -1) {
+				if item = strings.TrimSpace(item); item != "" {
+					out = append(out, item)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return []string{}
+}
+
+func resolveURL(baseRaw, target string) string {
+	if target = strings.TrimSpace(target); target == "" {
+		return ""
+	}
+	base, err1 := url.Parse(baseRaw)
+	ref, err2 := url.Parse(target)
+	if err1 != nil || err2 != nil {
+		return target
+	}
+	return base.ResolveReference(ref).String()
 }

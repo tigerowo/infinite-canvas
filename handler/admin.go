@@ -17,8 +17,33 @@ type adminBatchDeleteRequest struct {
 	IDs []string `json:"ids"`
 }
 
+type adminSavePromptCategoryRequest struct {
+	model.PromptCategory
+	IsNew bool `json:"isNew"`
+}
+
 func AdminPromptCategories(w http.ResponseWriter, r *http.Request) {
 	OK(w, service.ListPromptCategories())
+}
+
+func AdminSavePromptCategory(w http.ResponseWriter, r *http.Request) {
+	var req adminSavePromptCategoryRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	categories, err := service.SavePromptCategory(req.PromptCategory, req.IsNew)
+	if err != nil {
+		FailError(w, err)
+		return
+	}
+	OK(w, categories)
+}
+
+func AdminDeletePromptCategory(w http.ResponseWriter, r *http.Request, category string) {
+	categories, err := service.DeletePromptCategory(category)
+	if err != nil {
+		FailError(w, err)
+		return
+	}
+	OK(w, categories)
 }
 
 func AdminSyncAllPromptCategories(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +52,9 @@ func AdminSyncAllPromptCategories(w http.ResponseWriter, r *http.Request) {
 }
 
 func AdminPrompts(w http.ResponseWriter, r *http.Request) {
-	result, err := service.ListPrompts(parseQuery(r))
+	q := parseQuery(r)
+	q.IncludeDisabled = true
+	result, err := service.ListPrompts(q)
 	if err != nil {
 		FailError(w, err)
 		return

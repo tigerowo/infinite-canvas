@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { App } from "antd";
 
-import { deleteAdminPrompt, deleteAdminPrompts, fetchAdminPrompts, fetchAdminPromptCategories, saveAdminPrompt, syncAdminPromptCategoriesAll, syncAdminPromptCategory, type AdminPromptCategory } from "@/services/api/admin";
+import { deleteAdminPrompt, deleteAdminPromptCategory, deleteAdminPrompts, fetchAdminPrompts, fetchAdminPromptCategories, saveAdminPrompt, saveAdminPromptCategory, syncAdminPromptCategoriesAll, syncAdminPromptCategory, type AdminPromptCategory } from "@/services/api/admin";
 import type { Prompt } from "@/services/api/prompts";
 import { useUserStore } from "@/stores/use-user-store";
 
@@ -40,6 +40,7 @@ export function useAdminPrompts() {
         onSuccess: async (categories) => {
             queryClient.setQueryData<AdminPromptCategory[]>(["admin", "prompt-categories", token], categories);
             await queryClient.invalidateQueries({ queryKey: ["admin", "prompts"] });
+            await queryClient.invalidateQueries({ queryKey: ["prompts"] });
             message.success("远程提示词源已同步");
         },
         onError: (error) => {
@@ -52,10 +53,38 @@ export function useAdminPrompts() {
         onSuccess: async (categories) => {
             queryClient.setQueryData<AdminPromptCategory[]>(["admin", "prompt-categories", token], categories);
             await queryClient.invalidateQueries({ queryKey: ["admin", "prompts"] });
+            await queryClient.invalidateQueries({ queryKey: ["prompts"] });
             message.success("全部远程提示词源已同步");
         },
         onError: (error) => {
             message.error(error instanceof Error ? error.message : "同步失败");
+        },
+    });
+
+    const saveCategoryMutation = useMutation({
+        mutationFn: (item: Partial<AdminPromptCategory> & { isNew?: boolean }) => saveAdminPromptCategory(token, item),
+        onSuccess: async (categories) => {
+            queryClient.setQueryData<AdminPromptCategory[]>(["admin", "prompt-categories", token], categories);
+            await queryClient.invalidateQueries({ queryKey: ["admin", "prompts"] });
+            await queryClient.invalidateQueries({ queryKey: ["prompts"] });
+            message.success("提示词源已保存");
+        },
+        onError: (error) => {
+            message.error(error instanceof Error ? error.message : "保存提示词源失败");
+        },
+    });
+
+    const deleteCategoryMutation = useMutation({
+        mutationFn: (code: string) => deleteAdminPromptCategory(token, code),
+        onSuccess: async (categories, code) => {
+            queryClient.setQueryData<AdminPromptCategory[]>(["admin", "prompt-categories", token], categories);
+            if (category === code) updateFilters({ category: "", tag: [] });
+            await queryClient.invalidateQueries({ queryKey: ["admin", "prompts"] });
+            await queryClient.invalidateQueries({ queryKey: ["prompts"] });
+            message.success("提示词源已删除");
+        },
+        onError: (error) => {
+            message.error(error instanceof Error ? error.message : "删除提示词源失败");
         },
     });
 
@@ -127,8 +156,11 @@ export function useAdminPrompts() {
         total: data?.total || 0,
         isLoading: categoriesQuery.isFetching || promptsQuery.isFetching || saveMutation.isPending || deleteMutation.isPending || batchDeleteMutation.isPending,
         isSyncing: syncMutation.isPending || syncAllMutation.isPending,
+        isMutatingCategory: saveCategoryMutation.isPending || deleteCategoryMutation.isPending,
         syncCategory: (category: string) => syncMutation.mutateAsync(category),
         syncAllCategories: () => syncAllMutation.mutateAsync(),
+        saveCategory: (item: Partial<AdminPromptCategory> & { isNew?: boolean }) => saveCategoryMutation.mutateAsync(item),
+        deleteCategory: (code: string) => deleteCategoryMutation.mutateAsync(code),
         searchPrompts: (value = keyword) => updateFilters({ keyword: value }),
         changeCategory: (value: string) => updateFilters({ category: value, tag: [] }),
         changeTag: (value: string[]) => updateFilters({ tag: value }),

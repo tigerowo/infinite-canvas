@@ -372,7 +372,7 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `key` | string | 主键：`public`、`private`、`agent-skills-initialized` |
+| `key` | string | 主键：`public`、`private`、`agent-skills-initialized`、`prompt-sources` |
 | `value` | json | 配置内容 |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ [新增] 支持提示词源开关与自定义来源
 + [新增] MiniMax 官方等渠道支持 H3 Image 生图与参考图编辑
 + [修复] 修复 OpenAI Images 多参考图生图请求失败的问题
 + [修复] 修复 TokenDance 生图参考图传参和 Base64 图片格式识别

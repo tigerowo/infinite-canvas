@@ -1,7 +1,7 @@
 "use client";
 
 import { App, Button, Form, Input, Modal, Radio, Segmented, Select, Switch } from "antd";
-import { Check, Database, ExternalLink, HardDrive, LayoutGrid, Plus, RefreshCw, SlidersHorizontal, Sparkles, Trash2, Volume2 } from "lucide-react";
+import { BookOpen, Check, Database, ExternalLink, HardDrive, LayoutGrid, Plus, RefreshCw, SlidersHorizontal, Sparkles, Trash2, Volume2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 
@@ -11,6 +11,7 @@ import { GrokTtsVoiceSelect } from "@/components/grok-tts-voice-select";
 import { MiniMaxTtsVoiceSelect } from "@/components/minimax-tts-voice-select";
 import { UCloudTtsVoiceSelect } from "@/components/audio-settings-panel";
 import { ModelPicker } from "@/components/model-picker";
+import { PromptSourcesConfigPane } from "@/components/layout/prompt-sources-config-pane";
 import { fetchImageModels } from "@/services/api/image";
 import { isUCloudAudioConfig, normalizeUCloudTtsLanguage, ucloudTtsLanguageOptions } from "@/services/api/ucloud";
 import { fetchUserConfig, measureUserStorageProvider, syncUserModelConfig, syncUserStorageProvider } from "@/services/api/user-config";
@@ -48,7 +49,7 @@ const modelGroups: ModelGroup[] = [
     { capability: "audio", modelKey: "audioModel", workflowKey: "audioWorkflowRef", channelKey: "audioChannelId", modelsKey: "audioModels", defaultLabel: "默认音频模型", optionsLabel: "音频模型可选项" },
 ];
 
-type ConfigSectionKey = "channels" | "models" | "audio" | "canvas" | "s3" | "webdav";
+type ConfigSectionKey = "channels" | "models" | "audio" | "canvas" | "prompts" | "s3" | "webdav";
 type ProtocolFilterKey = "all" | "recommended" | "general" | "workflow";
 type PresetChannelCard = {
     id: string;
@@ -141,6 +142,7 @@ export function AppConfigModal() {
         { key: "models" as const, label: "默认模型", icon: Sparkles, activeDot: false },
         { key: "audio" as const, label: "音频设置", icon: Volume2, activeDot: false },
         { key: "canvas" as const, label: "画布与生成", icon: LayoutGrid, activeDot: false },
+        ...(effectiveMode === "local" ? [{ key: "prompts" as const, label: "提示词源", icon: BookOpen, activeDot: false }] : []),
         ...(canUseUserStorageProvider ? [
             { key: "s3" as const, label: "S3 / R2", icon: Database, activeDot: userStorage.enabled },
             { key: "webdav" as const, label: "WebDAV", icon: HardDrive, activeDot: userWebDAVStorage.enabled },
@@ -1015,6 +1017,7 @@ export function AppConfigModal() {
                                 </div>
                             ) : null}
                         </Form>
+                        {activeSection === "prompts" && effectiveMode === "local" ? <PromptSourcesConfigPane /> : null}
                     </div>
                 </div>
             </Modal>

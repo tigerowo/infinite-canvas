@@ -8,6 +8,7 @@ const (
 	SettingKeyPublic                 SettingKey = "public"
 	SettingKeyPrivate                SettingKey = "private"
 	SettingKeyAgentSkillsInitialized SettingKey = "agent-skills-initialized"
+	SettingKeyPromptSources          SettingKey = "prompt-sources"
 
 	StorageProviderTypeS3     = "s3"
 	StorageProviderTypeWebDAV = "webdav"
