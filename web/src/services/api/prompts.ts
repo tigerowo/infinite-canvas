@@ -35,7 +35,7 @@ export async function fetchPromptCategories() {
     return apiGet<PromptCategoryItem[]>("/api/prompt-categories");
 }
 
-export async function fetchPrompts({ keyword = "", tag = [], category = ALL_PROMPTS_OPTION, exclude = [], page, pageSize }: { keyword?: string; tag?: string[]; category?: string; exclude?: string[]; page?: number; pageSize?: number } = {}) {
+export async function fetchPrompts({ keyword = "", tag = [], category = ALL_PROMPTS_OPTION, exclude = [], skipTags = false, page, pageSize }: { keyword?: string; tag?: string[]; category?: string; exclude?: string[]; skipTags?: boolean; page?: number; pageSize?: number } = {}) {
     return apiGet<PromptListResponse>(
         "/api/prompts",
         compactApiParams({
@@ -43,6 +43,7 @@ export async function fetchPrompts({ keyword = "", tag = [], category = ALL_PROM
             ...(tag.length ? { tag } : {}),
             ...(category !== ALL_PROMPTS_OPTION ? { category } : {}),
             ...(exclude.length ? { exclude } : {}),
+            ...(skipTags ? { skipTags: "1" } : {}),
             ...(page ? { page } : {}),
             ...(pageSize ? { pageSize } : {}),
         }),

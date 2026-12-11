@@ -119,7 +119,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         if (target?.closest("[data-canvas-no-zoom]") && activeTool !== "pan") return;
         if (target?.closest("[data-connection-create-menu]")) return;
         const isBackgroundClick = !target?.closest("[data-node-id],[data-connection-id]");
-        if (event.button === 0 && isBackgroundClick && document.activeElement instanceof HTMLElement && (document.activeElement.isContentEditable || document.activeElement instanceof HTMLMediaElement)) document.activeElement.blur();
+        if (event.button === 0 && isBackgroundClick && event.currentTarget.contains(target) && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
 
         if (shouldPan) {
             event.preventDefault();

@@ -32,6 +32,7 @@ import { captureVideoFrame, type VideoFramePosition } from "../utils/canvas-vide
 import { PANORAMA_IMAGE_SIZE, PANORAMA_NODE_SIZE, buildPanoramaPrompt, isCanvasImageNodeType, isPanoramaNodeType } from "../utils/canvas-panorama";
 import { applyCameraPrompt } from "../utils/canvas-camera";
 import { GROUP_PADDING, findContainingGroupId, findGroupDropTarget, getNodeBounds, snapNodesIntoGroup } from "../utils/canvas-group";
+import { exportCanvasGroupFiles } from "../utils/canvas-export";
 import {
     calculateCanvasAlignment,
     createCanvasAlignmentContext,
@@ -2572,11 +2573,16 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     );
 
     const downloadNodeImage = useCallback((node: CanvasNodeData) => {
+        if (node.type === CanvasNodeType.Group) {
+            const hide = message.loading("正在下载...", 0);
+            void exportCanvasGroupFiles(node, nodesRef.current).catch(() => {}).finally(hide);
+            return;
+        }
         if ((!isCanvasImageNodeType(node.type) && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) || !node.metadata?.content) return;
         const basename = `canvas-${node.type}-${node.id}`;
         if (isCanvasImageNodeType(node.type)) return downloadGeneratedImage(node.metadata.content, basename, node.metadata.mimeType);
         saveAs(node.metadata.content, basename + "." + (node.type === CanvasNodeType.Video ? "mp4" : audioExtension(node.metadata.mimeType)));
-    }, []);
+    }, [message]);
 
     const disconnectNodeReference = useCallback((fromNodeId: string, toNodeId: string) => {
         setConnections((prev) => prev.filter((connection) => connection.fromNodeId !== fromNodeId || connection.toNodeId !== toNodeId));
@@ -3185,7 +3191,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     );
 
     function insertAssetAt(payload: InsertAssetPayload, position?: Position, nodeId?: string) {
-        const center = position || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+        const center = position || getCanvasCenter();
         if (payload.kind === "text") {
             createNode(CanvasNodeType.Text, position, payload.content, nodeId);
             return;
@@ -4531,7 +4537,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const storedImage = { url: image.dataUrl || await resolveImageUrl(image.storageKey), storageKey: image.storageKey || "", width: 1, height: 1, bytes: 0, mimeType: "" };
             const meta = storedImage.width === 1 && storedImage.height === 1 ? await readImageMeta(storedImage.url) : storedImage;
             const config = fitNodeSize(meta.width, meta.height);
-            const center = position || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+            const center = position || getCanvasCenter();
             const id = nodeId || `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const node: CanvasNodeData = {
                 id,
@@ -4540,7 +4546,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 position: { x: center.x - config.width / 2, y: center.y - config.height / 2 },
                 width: config.width,
                 height: config.height,
-                metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), prompt: image.prompt },
+                metadata: imageMetadata({ ...storedImage, width: meta.width, height: meta.height }),
             };
 
             setNodes((prev) => [...prev, node]);
@@ -4548,7 +4554,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setSelectedConnectionId(null);
             setDialogNodeId(id);
         },
-        [screenToCanvas, size.height, size.width],
+        [getCanvasCenter],
     );
 
     const insertAssetAtRef = useRef(insertAssetAt);
@@ -4596,6 +4602,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const position = assetInsertPositionRef.current || undefined;
             assetInsertPositionRef.current = null;
             void insertAssetAtRef.current(payload, position);
+            if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
             setAssetPickerOpen(false);
         },
         [],
@@ -4637,6 +4644,90 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     useEffect(() => () => {
         if (focusAnimationRef.current) cancelAnimationFrame(focusAnimationRef.current);
     }, []);
+
+    const handleNodeHoverStart = useCallback((nodeId: string) => {
+        if (nodeDraggingRef.current) return;
+        setHoveredNodeId(nodeId);
+    }, []);
+    const handleNodeHoverEnd = useCallback((nodeId: string) => {
+        setHoveredNodeId((current) => (current === nodeId ? null : current));
+    }, []);
+    const handleConvertDraft = useCallback(
+        (node: CanvasNodeData) => handleGenerateNode(node.id, "video", node.metadata?.prompt || "", node.metadata?.videoDraftTaskId),
+        [handleGenerateNode],
+    );
+    const handleViewNodeImage = useCallback((node: CanvasNodeData) => setPreviewNodeId(node.id), []);
+    const handleNodeContextMenu = useCallback((event: ReactMouseEvent, id: string) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setContextMenu({ type: "node", x: event.clientX, y: event.clientY, nodeId: id });
+    }, []);
+    const renderNodePanel = useCallback(
+        (panelNode: CanvasNodeData) =>
+            panelNode.type === CanvasNodeType.Config ? (
+                <CanvasConfigComposer
+                    value={panelNode.metadata?.composerContent ?? panelNode.metadata?.prompt ?? ""}
+                    inputs={configInputsById.get(panelNode.id) || []}
+                    onChange={(composerContent) => handleConfigNodeChange(panelNode.id, { composerContent })}
+                    onClose={() => setDialogNodeId(null)}
+                >
+                    <CanvasNodeReferenceBar
+                        nodeId={panelNode.id}
+                        connectedNodes={mediaReferencePanel?.connected ?? connectedNodesByNodeId.get(panelNode.id) ?? []}
+                        onDisconnect={disconnectNodeReference}
+                        onStartSelection={startNodeReferenceSelection}
+                        movableIds={mediaReferencePanel?.movableIds}
+                        onMove={moveNodeReference}
+                    />
+                </CanvasConfigComposer>
+            ) : panelNode.type === CanvasNodeType.Director ? null : (
+                <CanvasNodePromptPanel
+                    node={panelNode}
+                    isRunning={runningNodeId === panelNode.id}
+                    mentionReferences={mediaReferencePanel?.mentions ?? mentionReferencesByNodeId.get(panelNode.id) ?? []}
+                    connectedNodes={mediaReferencePanel?.connected ?? connectedNodesByNodeId.get(panelNode.id) ?? []}
+                    movableReferenceIds={mediaReferencePanel?.movableIds}
+                    onMoveReference={moveNodeReference}
+                    videoFrameOptions={videoFrameOptionsByNodeId.get(panelNode.id) || []}
+                    videoResourceOptions={videoResourceOptionsByNodeId.get(panelNode.id) || []}
+                    onPromptChange={handleNodePromptChange}
+                    onConfigChange={handleConfigNodeChange}
+                    onGenerate={(nodeId, mode, prompt) => {
+                        if (panelNode.metadata?.status === "stopped" && !prompt.trim()) void handleRetryNode(panelNode);
+                        else void handleGenerateNode(nodeId, mode, prompt);
+                    }}
+                    onStop={handleStopNode}
+                    onDisconnectReference={disconnectNodeReference}
+                    onStartReferenceSelection={startNodeReferenceSelection}
+                    onImageSettingsOpenChange={(open) => {
+                        setNodeImageSettingsOpen(open);
+                        if (open) setToolbarNodeId(null);
+                    }}
+                />
+            ),
+        [configInputsById, connectedNodesByNodeId, disconnectNodeReference, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, handleRetryNode, handleStopNode, mediaReferencePanel, mentionReferencesByNodeId, moveNodeReference, runningNodeId, startNodeReferenceSelection, videoFrameOptionsByNodeId, videoResourceOptionsByNodeId],
+    );
+    const renderNodeContent = useCallback(
+        (contentNode: CanvasNodeData) =>
+            contentNode.type === CanvasNodeType.Director ? (
+                <CanvasDirectorNodePanel onOpen={() => setOpenDirectorNodeId(contentNode.id)} />
+            ) : (
+                <CanvasConfigNodePanel
+                    node={contentNode}
+                    isRunning={runningNodeId === contentNode.id}
+                    inputSummary={getInputSummary(configInputsById.get(contentNode.id) || [])}
+                    videoFrameOptions={videoFrameOptionsByNodeId.get(contentNode.id) || []}
+                    videoResourceOptions={videoResourceOptionsByNodeId.get(contentNode.id) || []}
+                    onConfigChange={handleConfigNodeChange}
+                    onComposerToggle={() => setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id))}
+                    onGenerate={(nodeId) => {
+                        const target = nodesRef.current.find((item) => item.id === nodeId);
+                        void handleGenerateNode(nodeId, target?.metadata?.generationMode || "image", target?.metadata?.composerContent ?? target?.metadata?.prompt ?? "");
+                    }}
+                />
+            ),
+        [configInputsById, handleConfigNodeChange, handleGenerateNode, runningNodeId, videoFrameOptionsByNodeId, videoResourceOptionsByNodeId],
+    );
 
     if (!projectLoaded) return <CanvasRefreshShell />;
     return (
@@ -4773,94 +4864,25 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                             batchRecovering={collapsingBatchIds.has(node.id)}
                             batchMotion={batchMotionById.get(node.id)}
                             showImageInfo={showImageInfo}
-                            mentionReferences={mentionReferencesByNodeId.get(node.id) || []}
+                            mentionReferences={node.type === CanvasNodeType.Text ? mentionReferencesByNodeId.get(node.id) : undefined}
                             now={node.metadata?.status === NODE_STATUS_LOADING && !node.metadata.content && (node.type === CanvasNodeType.Video || isCanvasImageNodeType(node.type) || node.type === CanvasNodeType.Audio) ? canvasNow : undefined}
-                            renderPanel={(panelNode) =>
-                                panelNode.type === CanvasNodeType.Config ? (
-                                    <CanvasConfigComposer
-                                        value={panelNode.metadata?.composerContent ?? panelNode.metadata?.prompt ?? ""}
-                                        inputs={configInputsById.get(panelNode.id) || []}
-                                        onChange={(composerContent) => handleConfigNodeChange(panelNode.id, { composerContent })}
-                                        onClose={() => setDialogNodeId(null)}
-                                    >
-                                        <CanvasNodeReferenceBar
-                                            nodeId={panelNode.id}
-                                            connectedNodes={mediaReferencePanel?.connected ?? connectedNodesByNodeId.get(panelNode.id) ?? []}
-                                            onDisconnect={disconnectNodeReference}
-                                            onStartSelection={startNodeReferenceSelection}
-                                            movableIds={mediaReferencePanel?.movableIds}
-                                            onMove={moveNodeReference}
-                                        />
-                                    </CanvasConfigComposer>
-                                ) : panelNode.type === CanvasNodeType.Director ? null : (
-                                    <CanvasNodePromptPanel
-                                        node={panelNode}
-                                        isRunning={runningNodeId === panelNode.id}
-                                        mentionReferences={mediaReferencePanel?.mentions ?? mentionReferencesByNodeId.get(panelNode.id) ?? []}
-                                        connectedNodes={mediaReferencePanel?.connected ?? connectedNodesByNodeId.get(panelNode.id) ?? []}
-                                        movableReferenceIds={mediaReferencePanel?.movableIds}
-                                        onMoveReference={moveNodeReference}
-                                        videoFrameOptions={videoFrameOptionsByNodeId.get(panelNode.id) || []}
-                                        videoResourceOptions={videoResourceOptionsByNodeId.get(panelNode.id) || []}
-                                        onPromptChange={handleNodePromptChange}
-                                        onConfigChange={handleConfigNodeChange}
-                                        onGenerate={(nodeId, mode, prompt) => {
-                                            if (panelNode.metadata?.status === "stopped" && !prompt.trim()) void handleRetryNode(panelNode);
-                                            else void handleGenerateNode(nodeId, mode, prompt);
-                                        }}
-                                        onStop={handleStopNode}
-                                        onDisconnectReference={disconnectNodeReference}
-                                        onStartReferenceSelection={startNodeReferenceSelection}
-                                        onImageSettingsOpenChange={(open) => {
-                                            setNodeImageSettingsOpen(open);
-                                            if (open) setToolbarNodeId(null);
-                                        }}
-                                    />
-                                )
-                            }
-                            renderNodeContent={(contentNode) =>
-                                contentNode.type === CanvasNodeType.Director ? (
-                                    <CanvasDirectorNodePanel onOpen={() => setOpenDirectorNodeId(contentNode.id)} />
-                                ) : (
-                                    <CanvasConfigNodePanel
-                                        node={contentNode}
-                                        isRunning={runningNodeId === contentNode.id}
-                                        inputSummary={getInputSummary(configInputsById.get(contentNode.id) || [])}
-                                        videoFrameOptions={videoFrameOptionsByNodeId.get(contentNode.id) || []}
-                                        videoResourceOptions={videoResourceOptionsByNodeId.get(contentNode.id) || []}
-                                        onConfigChange={handleConfigNodeChange}
-                                        onComposerToggle={() => setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id))}
-                                        onGenerate={(nodeId) => {
-                                            const target = nodesRef.current.find((item) => item.id === nodeId);
-                                            void handleGenerateNode(nodeId, target?.metadata?.generationMode || "image", target?.metadata?.composerContent ?? target?.metadata?.prompt ?? "");
-                                        }}
-                                    />
-                                )
-                            }
+                            renderPanel={dialogNodeId === node.id && !selectionBox ? renderNodePanel : undefined}
+                            renderNodeContent={node.type === CanvasNodeType.Config || node.type === CanvasNodeType.Director ? renderNodeContent : undefined}
                             onMouseDown={handleNodeMouseDown}
-                            onHoverStart={(nodeId) => {
-                                if (nodeDraggingRef.current) return;
-                                setHoveredNodeId(nodeId);
-                            }}
-                            onHoverEnd={(nodeId) => {
-                                setHoveredNodeId((current) => (current === nodeId ? null : current));
-                            }}
+                            onHoverStart={handleNodeHoverStart}
+                            onHoverEnd={handleNodeHoverEnd}
                             onConnectStart={handleConnectStart}
                             onResize={handleNodeResize}
                             onContentChange={handleNodeContentChange}
                             onTitleChange={handleNodeTitleChange}
                             onToggleBatch={toggleBatchExpanded}
                             onSetBatchPrimary={setBatchPrimary}
-                            onRetry={(node) => void handleRetryNode(node)}
-                            onConvertDraft={node.type === CanvasNodeType.Video && node.metadata?.videoDraft && !SEEDANCE_25_FLASH.test(modelKey(node.metadata.model || "")) && node.metadata?.status === NODE_STATUS_SUCCESS && node.metadata?.videoDraftTaskId ? (node) => handleGenerateNode(node.id, "video", node.metadata?.prompt || "", node.metadata?.videoDraftTaskId) : undefined}
+                            onRetry={handleRetryNode}
+                            onConvertDraft={node.type === CanvasNodeType.Video && node.metadata?.videoDraft && !SEEDANCE_25_FLASH.test(modelKey(node.metadata.model || "")) && node.metadata?.status === NODE_STATUS_SUCCESS && node.metadata?.videoDraftTaskId ? handleConvertDraft : undefined}
                             isConvertingDraft={Boolean(node.metadata?.videoDraft && node.metadata.videoDraftTaskId && nodes.some((item) => item.type === CanvasNodeType.Video && !item.metadata?.videoDraft && item.metadata?.videoDraftTaskId === node.metadata?.videoDraftTaskId && (item.metadata?.status === NODE_STATUS_LOADING || item.metadata?.status === "stopping")))}
-                            onViewImage={(node) => setPreviewNodeId(node.id)}
-                            onSelectReference={selectNodeReference}
-                            onContextMenu={(event, id) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                setContextMenu({ type: "node", x: event.clientX, y: event.clientY, nodeId: id });
-                            }}
+                            onViewImage={handleViewNodeImage}
+                            onSelectReference={referencePickerNodeId ? selectNodeReference : undefined}
+                            onContextMenu={handleNodeContextMenu}
                         />
                     ))}
 

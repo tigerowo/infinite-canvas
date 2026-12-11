@@ -18,6 +18,7 @@ import { VideoSettingsPanel, isKIEKlingV3Config, kieKlingOmniVariant, normalizeV
 import { canvasThemes } from "@/lib/canvas-theme";
 import { formatBytes, formatDuration } from "@/lib/image-utils";
 import { isMiniMaxH3Config } from "@/lib/minimax-video";
+import { createZip } from "@/lib/zip";
 import { ARK_SEEDANCE_REFERENCE_LIMITS, boolConfig, isSeedanceVideoConfig, normalizeSeedanceRatio, seedanceReferenceLabel, seedanceVideoReferenceError, seedanceVideoReferenceHint, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { COGVIDEOX3_DURATIONS, isAgnesVideoV25Model, isCogVideoX3Model, modelKey, SEEDANCE_25_FLASH, normalizeCogVideoX3Duration, supportsVideoAudioGeneration, supportsVideoFrameReferences } from "@/lib/video-model-capabilities";
 import { deleteStoredMedia, downloadRemoteMedia, resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer } from "@/services/file-storage";
@@ -149,6 +150,7 @@ export default function VideoPage() {
     const [workbenchLayout, setWorkbenchLayoutState] = useState<WorkbenchLayout>("side");
     const [bottomSettingsCollapsed, setBottomSettingsCollapsed] = useState(true);
     const [promptDialogOpen, setPromptDialogOpen] = useState(false);
+    const [promptDialogTarget, setPromptDialogTarget] = useState<"prompt" | "image" | "firstFrame" | "lastFrame">("prompt");
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [assetPickerTarget, setAssetPickerTarget] = useState<AssetPickerTarget>("general");
     const [elementPickerIndex, setElementPickerIndex] = useState(0);
@@ -950,7 +952,7 @@ export default function VideoPage() {
         message.success("已加入我的素材");
     };
 
-    const insertPickedAsset = async (payload: InsertAssetPayload) => {
+    const insertPickedAsset = async (payload: InsertAssetPayload, target: AssetPickerTarget = assetPickerTarget) => {
         const insertImage = async () => {
             if (!referenceImageLimit) {
                 message.warning("当前 Kling 模型不支持参考图");
@@ -995,22 +997,22 @@ export default function VideoPage() {
             setAudioReferences((value) => [...value, ...next].slice(0, referenceLimits.audios));
         };
 
-        if (assetPickerTarget === "element") {
+        if (target === "element") {
             const next = elementReferenceFromAsset(payload);
             if (!next) {
                 message.warning("请选择图片、视频或音频素材");
             } else {
                 updateElementReferences(elementPickerIndex, (value) => [...value, next]);
             }
-        } else if (assetPickerTarget === "firstFrame") {
+        } else if (target === "firstFrame") {
             insertFrame("first");
-        } else if (assetPickerTarget === "lastFrame") {
+        } else if (target === "lastFrame") {
             insertFrame("last");
-        } else if (assetPickerTarget === "image") {
+        } else if (target === "image") {
             await insertImage();
-        } else if (assetPickerTarget === "video") {
+        } else if (target === "video") {
             insertVideo();
-        } else if (assetPickerTarget === "audio") {
+        } else if (target === "audio") {
             insertAudio();
         } else if (payload.kind === "text") {
             setPrompt(payload.content);
@@ -1280,7 +1282,7 @@ export default function VideoPage() {
                                 onLayoutChange={setWorkbenchLayout}
                                 onPromptChange={setPrompt}
                                 onNegativePromptChange={(value) => { setNegativePrompt(value); updateConfig("videoNegativePrompt", value); }}
-                                onOpenPromptLibrary={() => setPromptDialogOpen(true)}
+                                onOpenPromptLibrary={(target = "prompt") => { setPromptDialogTarget(target); setPromptDialogOpen(true); }}
                                 onOpenAssetPicker={openAssetPicker}
                                 onPastePrompt={() => void pastePromptFromClipboard()}
                                 onClearPrompt={() => setPrompt("")}
@@ -1316,7 +1318,7 @@ export default function VideoPage() {
                             openConfigDialog={openConfigDialog}
                             onLayoutChange={setWorkbenchLayout}
                             onPromptChange={setPrompt}
-                            onOpenPromptLibrary={() => setPromptDialogOpen(true)}
+                            onOpenPromptLibrary={(target = "prompt") => { setPromptDialogTarget(target); setPromptDialogOpen(true); }}
                             onOpenAssetPicker={openAssetPicker}
                             onPastePrompt={() => void pastePromptFromClipboard()}
                             onClearPrompt={() => setPrompt("")}
@@ -1414,7 +1416,7 @@ export default function VideoPage() {
                             onLayoutChange={setWorkbenchLayout}
                             onPromptChange={setPrompt}
                             onNegativePromptChange={(value) => { setNegativePrompt(value); updateConfig("videoNegativePrompt", value); }}
-                            onOpenPromptLibrary={() => setPromptDialogOpen(true)}
+                            onOpenPromptLibrary={(target = "prompt") => { setPromptDialogTarget(target); setPromptDialogOpen(true); }}
                             onOpenAssetPicker={openAssetPicker}
                             onPastePrompt={() => void pastePromptFromClipboard()}
                             onClearPrompt={() => setPrompt("")}
@@ -1480,7 +1482,7 @@ export default function VideoPage() {
                     event.target.value = "";
                 }}
             />
-            <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} />
+            <PromptSelectDialog open={promptDialogOpen} mode={promptDialogTarget === "prompt" ? "prompt" : "image"} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} onSelectImage={(item) => { if (promptDialogTarget !== "prompt") void insertPickedAsset({ kind: "image", dataUrl: item.coverUrl.trim(), title: item.title, source: "library" }, promptDialogTarget); }} />
             <AssetPickerModal open={assetPickerOpen} defaultTab="my-assets" onInsert={(payload) => void insertPickedAsset(payload)} onClose={() => setAssetPickerOpen(false)} />
             <Modal title="删除生成记录" open={deleteConfirmOpen} onCancel={() => setDeleteConfirmOpen(false)} onOk={deleteSelectedLogs} okText="删除" okButtonProps={{ danger: true }} cancelText="取消">
                 确定删除选中的 {selectedLogIds.length} 条生成记录吗？
@@ -1553,7 +1555,7 @@ function WorkbenchPanel({
     onLayoutChange: (layout: WorkbenchLayout) => void;
     onPromptChange: (value: string) => void;
     onNegativePromptChange?: (value: string) => void;
-    onOpenPromptLibrary: () => void;
+    onOpenPromptLibrary: (target?: "prompt" | "image" | "firstFrame" | "lastFrame") => void;
     onOpenAssetPicker: (target?: AssetPickerTarget) => void;
     onPastePrompt: () => void;
     onClearPrompt: () => void;
@@ -1621,7 +1623,7 @@ function WorkbenchPanel({
                             />
                             <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
                                 <Button title="清空输入" icon={<Trash2 className="size-4" />} onClick={onClearPrompt} />
-                                <Button title="提示词库" icon={<BookOpen className="size-4" />} onClick={onOpenPromptLibrary} />
+                                <Button title="提示词库" icon={<BookOpen className="size-4" />} onClick={() => onOpenPromptLibrary("prompt")} />
                                 <Button title="我的素材" icon={<FolderPlus className="size-4" />} onClick={() => onOpenAssetPicker()} />
                                 <Button title="参数配置" className={`lg:hidden ${!bottomSettingsCollapsed ? "!border-sky-500/30 !bg-sky-500/10 !text-sky-500" : ""}`} icon={<SlidersHorizontal className="size-4" />} onClick={() => setBottomSettingsCollapsed?.(!bottomSettingsCollapsed)} />
                                 <Button title="切换到侧边工作台" icon={<PanelLeft className="size-4" />} onClick={() => onLayoutChange("side")} />
@@ -1686,7 +1688,7 @@ function WorkbenchPanel({
                         <div className="flex flex-wrap gap-1">
                             <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={onPastePrompt}>读取剪贴板</Button>
                             <Button size="small" icon={<Trash2 className="size-3.5" />} onClick={onClearPrompt}>清空</Button>
-                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={onOpenPromptLibrary}>提示词库</Button>
+                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => onOpenPromptLibrary("prompt")}>提示词库</Button>
                             <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => onOpenAssetPicker()}>我的素材</Button>
                         </div>
                         <Input.TextArea value={prompt} onChange={(event) => onPromptChange(event.target.value)} rows={6} placeholder="描述镜头运动、主体动作、场景氛围和画面风格" />
@@ -1694,7 +1696,7 @@ function WorkbenchPanel({
                 </WorkbenchSection>
                 {frameReferencesEnabled ? (
                     <WorkbenchSection title="首尾帧" count={[firstFrame, lastFrame].filter(Boolean).length}>
-                        <FrameReferenceStrip firstFrame={firstFrame} lastFrame={lastFrame} onPasteFrame={onPasteFrame} onUploadFrame={onUploadFrame} onOpenAssetPicker={onOpenAssetPicker} onRemoveFrame={onRemoveFrame} />
+                        <FrameReferenceStrip firstFrame={firstFrame} lastFrame={lastFrame} onPasteFrame={onPasteFrame} onUploadFrame={onUploadFrame} onOpenAssetPicker={onOpenAssetPicker} onOpenPromptLibrary={onOpenPromptLibrary} onRemoveFrame={onRemoveFrame} />
                     </WorkbenchSection>
                 ) : null}
                 <WorkbenchSection title="参考图" count={references.length}>
@@ -1703,6 +1705,7 @@ function WorkbenchPanel({
                             <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={onPasteReferences}>剪切板</Button>
                             <Button size="small" icon={<Upload className="size-3.5" />} onClick={onUploadReferences}>上传</Button>
                             <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => onOpenAssetPicker("image")}>从素材库选择</Button>
+                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => onOpenPromptLibrary("image")}>从提示词库选择</Button>
                         </div>
                         <ReferenceImageStrip references={references} maxCount={referenceLimits.images} onRemoveReference={onRemoveReference} onMoveReference={onMoveReference} />
                     </div>
@@ -1766,12 +1769,12 @@ function WorkbenchSection({ title, count, children }: { title: string; count?: n
     );
 }
 
-function FrameReferenceStrip({ firstFrame, lastFrame, compact = false, onPasteFrame, onUploadFrame, onOpenAssetPicker, onRemoveFrame }: { firstFrame: ReferenceImage | null; lastFrame: ReferenceImage | null; compact?: boolean; onPasteFrame?: (slot: "first" | "last") => void; onUploadFrame: (slot: "first" | "last") => void; onOpenAssetPicker?: (target?: AssetPickerTarget) => void; onRemoveFrame: (slot: "first" | "last") => void }) {
+function FrameReferenceStrip({ firstFrame, lastFrame, compact = false, onPasteFrame, onUploadFrame, onOpenAssetPicker, onOpenPromptLibrary, onRemoveFrame }: { firstFrame: ReferenceImage | null; lastFrame: ReferenceImage | null; compact?: boolean; onPasteFrame?: (slot: "first" | "last") => void; onUploadFrame: (slot: "first" | "last") => void; onOpenAssetPicker?: (target?: AssetPickerTarget) => void; onOpenPromptLibrary?: (target?: "prompt" | "image" | "firstFrame" | "lastFrame") => void; onRemoveFrame: (slot: "first" | "last") => void }) {
     if (!compact) {
         return (
             <div className="space-y-2">
-                <FrameReferenceRow label="首帧" slot="first" reference={firstFrame} onPasteFrame={onPasteFrame} onUploadFrame={onUploadFrame} onOpenAssetPicker={onOpenAssetPicker} onRemoveFrame={onRemoveFrame} />
-                <FrameReferenceRow label="尾帧" slot="last" reference={lastFrame} onPasteFrame={onPasteFrame} onUploadFrame={onUploadFrame} onOpenAssetPicker={onOpenAssetPicker} onRemoveFrame={onRemoveFrame} />
+                <FrameReferenceRow label="首帧" slot="first" reference={firstFrame} onPasteFrame={onPasteFrame} onUploadFrame={onUploadFrame} onOpenAssetPicker={onOpenAssetPicker} onOpenPromptLibrary={onOpenPromptLibrary} onRemoveFrame={onRemoveFrame} />
+                <FrameReferenceRow label="尾帧" slot="last" reference={lastFrame} onPasteFrame={onPasteFrame} onUploadFrame={onUploadFrame} onOpenAssetPicker={onOpenAssetPicker} onOpenPromptLibrary={onOpenPromptLibrary} onRemoveFrame={onRemoveFrame} />
             </div>
         );
     }
@@ -1783,7 +1786,7 @@ function FrameReferenceStrip({ firstFrame, lastFrame, compact = false, onPasteFr
     );
 }
 
-function FrameReferenceRow({ label, slot, reference, onPasteFrame, onUploadFrame, onOpenAssetPicker, onRemoveFrame }: { label: string; slot: "first" | "last"; reference: ReferenceImage | null; onPasteFrame?: (slot: "first" | "last") => void; onUploadFrame: (slot: "first" | "last") => void; onOpenAssetPicker?: (target?: AssetPickerTarget) => void; onRemoveFrame: (slot: "first" | "last") => void }) {
+function FrameReferenceRow({ label, slot, reference, onPasteFrame, onUploadFrame, onOpenAssetPicker, onOpenPromptLibrary, onRemoveFrame }: { label: string; slot: "first" | "last"; reference: ReferenceImage | null; onPasteFrame?: (slot: "first" | "last") => void; onUploadFrame: (slot: "first" | "last") => void; onOpenAssetPicker?: (target?: AssetPickerTarget) => void; onOpenPromptLibrary?: (target?: "prompt" | "image" | "firstFrame" | "lastFrame") => void; onRemoveFrame: (slot: "first" | "last") => void }) {
     return (
         <div className="space-y-2 rounded-lg border border-dashed border-stone-300 p-2 dark:border-stone-700">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1792,6 +1795,7 @@ function FrameReferenceRow({ label, slot, reference, onPasteFrame, onUploadFrame
                     <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={() => onPasteFrame?.(slot)}>读取剪贴板</Button>
                     <Button size="small" icon={<Upload className="size-3.5" />} onClick={() => onUploadFrame(slot)}>上传</Button>
                     <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => onOpenAssetPicker?.(slot === "first" ? "firstFrame" : "lastFrame")}>从素材库选择</Button>
+                    <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => onOpenPromptLibrary?.(slot === "first" ? "firstFrame" : "lastFrame")}>从提示词库选择</Button>
                 </div>
             </div>
             <FrameReferenceSlot label={label} reference={reference} compact={false} onUpload={() => onUploadFrame(slot)} onRemove={() => onRemoveFrame(slot)} />
@@ -2034,6 +2038,7 @@ function ResultsPanel({
     onSaveAsset: (video: GeneratedVideo) => void;
     syncingVideoIds: string[];
 }) {
+    const { message } = App.useApp();
     const visibleResults = results.filter((result) => result.status !== "failed" || pendingCount > 0);
     const liveResultKeys = new Set(visibleResults.flatMap(videoResultIdentityKeys));
     const liveLogIds = new Set(visibleResults.flatMap((result) => [result.taskLogId, result.id]).filter((id): id is string => Boolean(id)));
@@ -2042,6 +2047,25 @@ function ResultsPanel({
     const allSelected = Boolean(visibleLogs.length) && visibleLogs.every((log) => selectedLogIds.includes(log.id));
     const selectedVideos = visibleLogs.flatMap((log) => selectedLogIds.includes(log.id) && log.video ? [log.video] : []);
     const toggleVisibleLogs = () => onSelectedLogIdsChange(allSelected ? selectedLogIds.filter((id) => !visibleLogs.some((log) => log.id === id)) : Array.from(new Set([...selectedLogIds, ...visibleLogs.map((log) => log.id)])));
+    const downloadSelectedVideos = async () => {
+        if (selectedVideos.length === 1) return onDownload(selectedVideos[0]);
+        const hide = message.loading("正在下载...", 0);
+        try {
+            const files = (
+                await Promise.all(
+                    selectedVideos.map(async (video, index) => {
+                        const blob = await downloadRemoteMedia(video.url).catch(() => null);
+                        return blob ? { name: `video-${index + 1}.mp4`, data: blob } : null;
+                    }),
+                )
+            ).filter((item): item is { name: string; data: Blob } => Boolean(item));
+            if (files.length) saveAs(await createZip(files), "生成视频.zip");
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "视频下载失败");
+        } finally {
+            hide();
+        }
+    };
 
     return (
         <section className={`thin-scrollbar rounded-lg border border-stone-200 bg-card p-4 shadow-sm dark:border-stone-800 lg:min-h-0 lg:overflow-y-auto lg:p-5 ${className}`}>
@@ -2055,7 +2079,7 @@ function ResultsPanel({
                 <div className="flex shrink-0 items-center gap-2">
                     <Button size="small" icon={<Plus className="size-3.5" />} onClick={onCreateSession}>新建</Button>
                     <Button size="small" icon={<CheckSquare className="size-3.5" />} disabled={!visibleLogs.length} onClick={toggleVisibleLogs}>{allSelected ? "取消" : "全选"}</Button>
-                    <Button size="small" icon={<Download className="size-3.5" />} disabled={!selectedVideos.length} onClick={() => selectedVideos.forEach(onDownload)}>下载</Button>
+                    <Button size="small" icon={<Download className="size-3.5" />} disabled={!selectedVideos.length} onClick={() => void downloadSelectedVideos()}>下载</Button>
                     <Button size="small" danger icon={<Trash2 className="size-3.5" />} disabled={!selectedLogIds.length} onClick={onDeleteSelected}>删除</Button>
                 </div>
             </div>

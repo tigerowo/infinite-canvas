@@ -1,10 +1,10 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { useParams } from "next/navigation";
 import { Empty, Input, Pagination, Select, Spin } from "antd";
-import { useQuery } from "@tanstack/react-query";
-import { BookOpen, ChevronRight, Clapperboard, Eye, FileText, Group, Image as ImageIcon, Music2, Plus, Search, Settings2, Type, Video } from "lucide-react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { BookOpen, ChevronRight, Clapperboard, FileText, Group, Image as ImageIcon, ImagePlus, Music2, Plus, Search, Settings2, Type, Video } from "lucide-react";
 import { motion } from "motion/react";
 
 import { AssetFormModal } from "@/components/assets/asset-form-modal";
@@ -13,10 +13,10 @@ import { useCopyText } from "@/hooks/use-copy-text";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { cn } from "@/lib/utils";
 import { fetchAssetLibrary, type AssetLibraryItem } from "@/services/api/assets";
-import { fetchPrompts, type Prompt } from "@/services/api/prompts";
+import { fetchPromptCategories, fetchPrompts, type Prompt } from "@/services/api/prompts";
 import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
-import { useLocalPromptSourceStore } from "@/stores/use-local-prompt-source-store";
+import { useLocalPromptSourceStore, type LocalPromptSource } from "@/stores/use-local-prompt-source-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore } from "@/stores/use-user-store";
 
@@ -31,7 +31,10 @@ const PANEL_EASE = [0.22, 1, 0.36, 1] as const;
 const PANEL_MIN_WIDTH = 220;
 const PANEL_MAX_WIDTH = 480;
 const ASSET_PAGE_SIZE = 12;
+const PROMPT_BATCH_SIZE = 30;
 const PROMPT_CACHE_TIME = 24 * 60 * 60 * 1000;
+const EMPTY_STRINGS: string[] = [];
+const EMPTY_PROMPTS: Prompt[] = [];
 
 type PanelTab = "canvas" | "assets" | "prompts";
 
@@ -450,40 +453,56 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ theme, onInsert }: { t
     const customSources = useLocalPromptSourceStore((s) => s.customSources);
     const cachedItems = useLocalPromptSourceStore((s) => s.cachedItems);
     const ready = isUserReady && (isLoggedIn || hasHydrated);
-    const exclude = isLoggedIn ? [] : hiddenBuiltIn;
+    const exclude = isLoggedIn ? EMPTY_STRINGS : hiddenBuiltIn;
     const localSources = useMemo(() => (isLoggedIn ? [] : customSources.filter((s) => s.enabled)), [customSources, isLoggedIn]);
     const [keyword, setKeyword] = useState("");
+    const [searchKeyword, setSearchKeyword] = useState("");
     const [expanded, setExpanded] = useState<Record<string, boolean>>({ system: true });
     const [detail, setDetail] = useState<Prompt | null>(null);
+    const listRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        const trimmed = keyword.trim();
+        const timer = window.setTimeout(() => {
+            setSearchKeyword((prev) => {
+                if (prev !== trimmed) listRef.current?.scrollTo({ top: 0 });
+                return trimmed;
+            });
+        }, trimmed ? 250 : 0);
+        return () => window.clearTimeout(timer);
+    }, [keyword]);
+
     const categoryQuery = useQuery({
-        queryKey: ["canvas-side-prompt-categories", isLoggedIn, exclude],
-        queryFn: () => fetchPrompts({ exclude, page: 1, pageSize: 1 }),
+        queryKey: ["canvas-side-prompt-categories"],
+        queryFn: fetchPromptCategories,
         enabled: ready,
-        retry: false,
+        retry: 1,
     });
     const remoteCategories = useMemo(() => {
-        const list = categoryQuery.data?.categories || [];
+        const list = (categoryQuery.data || []).map((item) => item.category).filter((category) => category && !exclude.includes(category));
         return list.includes("system") ? ["system", ...list.filter((c) => c !== "system")] : list;
-    }, [categoryQuery.data?.categories]);
+    }, [categoryQuery.data, exclude]);
 
     return (
         <div className="flex h-full flex-col">
             <div className="px-3 pb-2.5 pt-1">
                 <Input size="small" allowClear prefix={<Search className="size-3.5 text-stone-400" />} placeholder="搜索提示词" value={keyword} onChange={(event) => setKeyword(event.target.value)} />
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
                 {!ready || categoryQuery.isLoading ? <div className="flex justify-center pt-16"><Spin size="small" /></div> : (
-                    <div className="space-y-2">
-                        {remoteCategories.map((category) => {
-                            const opened = Boolean(expanded[category]) || Boolean(keyword.trim());
-                            return <PromptGroup key={category} category={category} keyword={keyword} open={opened} theme={theme} onToggle={() => setExpanded((current) => ({ ...current, [category]: !current[category] }))} onView={setDetail} onInsert={onInsert} />;
-                        })}
-                        {localSources.map((source) => {
-                            const key = `local:${source.id}`;
-                            const opened = Boolean(expanded[key]) || Boolean(keyword.trim());
-                            return <PromptGroup key={key} category={source.name} localItems={cachedItems[source.id] || []} keyword={keyword} open={opened} theme={theme} onToggle={() => setExpanded((current) => ({ ...current, [key]: !current[key] }))} onView={setDetail} onInsert={onInsert} />;
-                        })}
-                    </div>
+                    searchKeyword ? (
+                        <PromptSearchResults key={searchKeyword} keyword={searchKeyword} exclude={exclude} remoteCategories={remoteCategories} localSources={localSources} cachedItems={cachedItems} theme={theme} scrollRootRef={listRef} onView={setDetail} onInsert={onInsert} />
+                    ) : (
+                        <div className="space-y-2">
+                            {remoteCategories.map((category) => (
+                                <PromptGroup key={category} category={category} open={Boolean(expanded[category])} theme={theme} scrollRootRef={listRef} onToggle={() => setExpanded((current) => ({ ...current, [category]: !current[category] }))} onView={setDetail} onInsert={onInsert} />
+                            ))}
+                            {localSources.map((source) => {
+                                const key = `local:${source.id}`;
+                                return <PromptGroup key={key} category={source.name} localItems={cachedItems[source.id] || EMPTY_PROMPTS} open={Boolean(expanded[key])} theme={theme} scrollRootRef={listRef} onToggle={() => setExpanded((current) => ({ ...current, [key]: !current[key] }))} onView={setDetail} onInsert={onInsert} />;
+                            })}
+                        </div>
+                    )
                 )}
             </div>
             <PromptDetailDialog prompt={detail} onClose={() => setDetail(null)} onCopy={(prompt) => copyText(prompt, "已复制提示词")} />
@@ -491,51 +510,127 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ theme, onInsert }: { t
     );
 });
 
-async function fetchPromptCategory(category: string) {
-    const first = await fetchPrompts({ category, page: 1, pageSize: 500 });
-    if (first.total <= first.items.length) return first.items;
+const nextPromptPage = (last: { items: Prompt[]; total: number }, pages: { items: Prompt[] }[]) =>
+    last.items.length > 0 && pages.reduce((sum, page) => sum + page.items.length, 0) < last.total ? pages.length + 1 : undefined;
 
-    const pages = await Promise.all(
-        Array.from(
-            { length: Math.ceil(first.total / 500) - 1 },
-            (_, index) => fetchPrompts({ category, page: index + 2, pageSize: 500 }),
-        ),
-    );
-
-    return [...first.items, ...pages.flatMap((page) => page.items)];
+function useScrollLoadMore(targetRef: RefObject<HTMLDivElement | null>, rootRef: RefObject<HTMLDivElement | null>, enabled: boolean, triggerKey: number, onLoadMore: () => void | Promise<unknown>) {
+    const pendingRef = useRef(false);
+    const fnRef = useRef(onLoadMore);
+    useEffect(() => { fnRef.current = onLoadMore; }, [onLoadMore]);
+    useEffect(() => {
+        const target = targetRef.current;
+        if (!enabled || !target) return;
+        const observer = new IntersectionObserver(
+            ([entry]) => {
+                if (!entry?.isIntersecting || pendingRef.current) return;
+                pendingRef.current = true;
+                void Promise.resolve().then(() => fnRef.current()).catch(() => {}).finally(() => { pendingRef.current = false; });
+            },
+            { root: rootRef.current, rootMargin: "200px" },
+        );
+        observer.observe(target);
+        return () => observer.disconnect();
+    }, [enabled, rootRef, targetRef, triggerKey]);
 }
 
-function PromptGroup({ category, localItems, keyword, open, theme, onToggle, onView, onInsert }: { category: string; localItems?: Prompt[]; keyword: string; open: boolean; theme: CanvasTheme; onToggle: () => void; onView: (prompt: Prompt) => void; onInsert: (payload: InsertAssetPayload) => void }) {
+function PromptSearchResults({ keyword, exclude, remoteCategories, localSources, cachedItems, theme, scrollRootRef, onView, onInsert }: { keyword: string; exclude: string[]; remoteCategories: string[]; localSources: LocalPromptSource[]; cachedItems: Record<string, Prompt[]>; theme: CanvasTheme; scrollRootRef: RefObject<HTMLDivElement | null>; onView: (prompt: Prompt) => void; onInsert: (payload: InsertAssetPayload) => void }) {
+    const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+    const loadMoreRef = useRef<HTMLDivElement>(null);
+    const query = useInfiniteQuery({
+        queryKey: ["canvas-side-prompt-search", keyword, exclude],
+        initialPageParam: 1,
+        queryFn: ({ pageParam }) => fetchPrompts({ keyword, exclude, page: pageParam, pageSize: PROMPT_BATCH_SIZE, skipTags: true }),
+        getNextPageParam: nextPromptPage,
+        enabled: remoteCategories.length > 0,
+        staleTime: PROMPT_CACHE_TIME,
+        gcTime: PROMPT_CACHE_TIME,
+        retry: 1,
+    });
+    const remoteItems = useMemo(() => query.data?.pages?.flatMap((page) => page.items) || EMPTY_PROMPTS, [query.data]);
+    const groups = useMemo(() => {
+        const map = new Map<string, Prompt[]>();
+        remoteItems.forEach((item) => {
+            const list = map.get(item.category);
+            if (list) list.push(item);
+            else map.set(item.category, [item]);
+        });
+        const order = [...remoteCategories, ...Array.from(map.keys()).filter((c) => !remoteCategories.includes(c))];
+        const kw = keyword.toLowerCase();
+        return [
+            ...order.flatMap((category) => (map.has(category) ? [{ key: category, category, items: map.get(category)!, local: false }] : [])),
+            ...localSources.flatMap((source) => {
+                const matched = (cachedItems[source.id] || EMPTY_PROMPTS).filter((item) => [item.title, item.prompt].join(" ").toLowerCase().includes(kw));
+                return matched.length ? [{ key: `local:${source.id}`, category: source.name, items: matched, local: true }] : [];
+            }),
+        ];
+    }, [cachedItems, keyword, localSources, remoteCategories, remoteItems]);
+    const pending = remoteCategories.length > 0 && query.isLoading;
+    const failed = remoteCategories.length > 0 && query.isError && !remoteItems.length;
+
+    useScrollLoadMore(loadMoreRef, scrollRootRef, Boolean(query.hasNextPage), remoteItems.length, () => query.fetchNextPage());
+
+    return (
+        <div className="space-y-2">
+            {pending ? <div className="flex justify-center py-6"><Spin size="small" /></div> : failed ? (
+                <button type="button" onClick={() => void query.refetch()} className="block w-full py-4 text-center text-xs text-red-500 opacity-80 transition hover:opacity-100">加载失败，点击重试</button>
+            ) : null}
+            {groups.map(({ key, category, items, local }) => (
+                <PromptGroup key={key} category={category} localItems={items} open={!collapsed[key]} theme={theme} scrollRootRef={scrollRootRef} onToggle={() => setCollapsed((c) => ({ ...c, [key]: !c[key] }))} onView={onView} onInsert={onInsert} noBatch={!local} />
+            ))}
+            {query.hasNextPage ? (
+                <div ref={loadMoreRef} className="flex justify-center py-2">
+                    {query.isFetchingNextPage ? <Spin size="small" /> : query.isFetchNextPageError ? <button type="button" onClick={() => void query.fetchNextPage()} className="text-xs text-red-500 opacity-80 transition hover:opacity-100">加载失败，点击重试</button> : null}
+                </div>
+            ) : null}
+            {!pending && !failed && !groups.length ? <div className="py-8 text-center text-xs opacity-40">没有找到匹配的提示词</div> : null}
+        </div>
+    );
+}
+
+function PromptGroup({ category, localItems, open, theme, scrollRootRef, onToggle, onView, onInsert, noBatch }: { category: string; localItems?: Prompt[]; open: boolean; theme: CanvasTheme; scrollRootRef: RefObject<HTMLDivElement | null>; onToggle: () => void; onView: (prompt: Prompt) => void; onInsert: (payload: InsertAssetPayload) => void; noBatch?: boolean }) {
     const label = category === "system" ? "系统提示词" : category;
-    const query = useQuery({
-        queryKey: ["canvas-side-prompt-category", category],
-        queryFn: () => fetchPromptCategory(category),
+    const [localLimit, setLocalLimit] = useState(PROMPT_BATCH_SIZE);
+    const loadMoreRef = useRef<HTMLDivElement>(null);
+    const query = useInfiniteQuery({
+        queryKey: ["canvas-side-prompt-category-pages", localItems ? "" : category],
+        initialPageParam: 1,
+        queryFn: ({ pageParam }) => fetchPrompts({ category, page: pageParam, pageSize: PROMPT_BATCH_SIZE, skipTags: true }),
+        getNextPageParam: nextPromptPage,
         enabled: open && !localItems,
         staleTime: PROMPT_CACHE_TIME,
         gcTime: PROMPT_CACHE_TIME,
-        retry: false,
+        retry: 1,
     });
-    const items = useMemo(() => {
-        const queryText = keyword.trim().toLowerCase();
-        const cachedItems = localItems ?? (query.data || []);
-        return queryText ? cachedItems.filter((item) => [item.title, item.prompt].join(" ").toLowerCase().includes(queryText)) : cachedItems;
-    }, [keyword, localItems, query.data]);
+    const items = useMemo(() => (localItems ? (noBatch ? localItems : localItems.slice(0, localLimit)) : query.data?.pages?.flatMap((page) => page.items) || EMPTY_PROMPTS), [localItems, localLimit, noBatch, query.data]);
+    const total = localItems ? localItems.length : query.data?.pages?.[0]?.total ?? 0;
+    const hasMore = localItems ? !noBatch && items.length < localItems.length : Boolean(query.hasNextPage);
+
+    useEffect(() => setLocalLimit(PROMPT_BATCH_SIZE), [open]);
+    useScrollLoadMore(loadMoreRef, scrollRootRef, open && hasMore, items.length, () => (localItems ? setLocalLimit((value) => value + PROMPT_BATCH_SIZE) : query.fetchNextPage()));
+
     return (
         <div>
             <button type="button" onClick={onToggle} className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left text-xs font-semibold opacity-75 transition hover:opacity-100">
                 <ChevronRight className={cn("size-3.5 transition-transform", open && "rotate-90")} />
                 <BookOpen className="size-3.5" />
                 <span className="min-w-0 flex-1 truncate">{label}</span>
-                {(localItems || (query.isSuccess && (category === "system" || open))) ? <span className="opacity-50">{items.length}</span> : null}
+                {(localItems || (query.isSuccess && (category === "system" || open))) ? <span className="opacity-50">{total}</span> : null}
             </button>
             {open ? (
                 <div className="space-y-1.5 px-1 pb-2 pt-1">
-                    {!localItems && query.isLoading ? <div className="flex justify-center py-6"><Spin size="small" /></div> : !localItems && query.isError ? (
+                    {!localItems && query.isLoading ? <div className="flex justify-center py-6"><Spin size="small" /></div> : !localItems && query.isError && !items.length ? (
                         <button type="button" onClick={() => void query.refetch()} className="block w-full py-4 text-center text-xs text-red-500 opacity-80 transition hover:opacity-100">
                             加载失败，点击重试
                         </button>
                     ) : items.length ? (
-                        items.map((item) => <PromptRow key={item.id} item={item} theme={theme} onView={() => onView(item)} onInsert={() => onInsert({ kind: "text", content: item.prompt, title: item.title })} />)
+                        <>
+                            {items.map((item) => <PromptRow key={item.id} item={item} theme={theme} onView={() => onView(item)} onInsert={onInsert} />)}
+                            {hasMore ? (
+                                <div ref={loadMoreRef} className="flex justify-center py-2">
+                                    {!localItems && query.isFetchingNextPage ? <Spin size="small" /> : !localItems && query.isFetchNextPageError ? <button type="button" onClick={() => void query.fetchNextPage()} className="text-xs text-red-500 opacity-80 transition hover:opacity-100">加载失败，点击重试</button> : null}
+                                </div>
+                            ) : null}
+                        </>
                     ) : (
                         <div className="py-4 text-center text-xs opacity-40">{category === "system" ? "暂无提示词" : "该分类暂无提示词"}</div>
                     )}
@@ -545,17 +640,19 @@ function PromptGroup({ category, localItems, keyword, open, theme, onToggle, onV
     );
 }
 
-function PromptRow({ item, theme, onView, onInsert }: { item: Prompt; theme: CanvasTheme; onView: () => void; onInsert: () => void }) {
+function PromptRow({ item, theme, onView, onInsert }: { item: Prompt; theme: CanvasTheme; onView: () => void; onInsert: (payload: InsertAssetPayload) => void }) {
     return (
-        <div className="group relative flex items-center gap-2.5 rounded-lg px-2 py-2 transition hover:bg-black/5 dark:hover:bg-white/5">
-            {item.coverUrl ? <img src={item.coverUrl} alt="" className="size-10 shrink-0 rounded-md object-cover" loading="lazy" /> : <span className="grid size-10 shrink-0 place-items-center rounded-md" style={{ background: theme.node.panel }}><FileText className="size-4 opacity-50" /></span>}
-            <button type="button" onClick={onView} className="min-w-0 flex-1 text-left">
-                <span className="block truncate text-sm font-medium leading-snug">{item.title}</span>
-                <span className="mt-0.5 block truncate text-xs leading-snug opacity-50">{item.prompt}</span>
+        <div className="group relative flex items-center gap-2.5 rounded-lg px-2 py-2 transition hover:bg-black/5 dark:hover:bg-white/5 [content-visibility:auto] [contain-intrinsic-size:auto_64px]">
+            <button type="button" onClick={onView} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
+                {item.coverUrl ? <img src={item.coverUrl} alt="" className="size-10 shrink-0 rounded-md object-cover" loading="lazy" /> : <span className="grid size-10 shrink-0 place-items-center rounded-md" style={{ background: theme.node.panel }}><FileText className="size-4 opacity-50" /></span>}
+                <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium leading-snug">{item.title}</span>
+                    <span className="mt-0.5 block truncate text-xs leading-snug opacity-50">{item.prompt}</span>
+                </span>
             </button>
             <div className="flex shrink-0 flex-col items-center gap-0.5">
-                <button type="button" onClick={onView} className="grid size-6 place-items-center rounded-md opacity-60 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10" aria-label="查看详情"><Eye className="size-3.5" /></button>
-                <button type="button" onClick={onInsert} className="grid size-6 place-items-center rounded-md opacity-60 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10" style={{ color: theme.toolbar.activeText }} aria-label="插入画布"><Plus className="size-3.5" /></button>
+                {item.coverUrl ? <button type="button" onClick={() => onInsert({ kind: "image", dataUrl: item.coverUrl, title: item.title })} className="grid size-6 place-items-center rounded-md opacity-60 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10" style={{ color: theme.toolbar.activeText }} title="插入图片" aria-label="插入图片"><ImagePlus className="size-3.5" /></button> : null}
+                <button type="button" onClick={() => onInsert({ kind: "text", content: item.prompt, title: item.title })} className="grid size-6 place-items-center rounded-md opacity-60 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10" style={{ color: theme.toolbar.activeText }} title="插入提示词" aria-label="插入提示词"><Plus className="size-3.5" /></button>
             </div>
         </div>
     );

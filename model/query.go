@@ -10,6 +10,7 @@ type Query struct {
 	Category        string
 	Exclude         []string
 	IncludeDisabled bool
+	SkipTags        bool
 	Type     string
 	Page     int
 	PageSize int

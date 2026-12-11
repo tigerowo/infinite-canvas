@@ -38,6 +38,7 @@ import { AssetPickerModal, type InsertAssetPayload } from "@/app/(user)/canvas/c
 import { CanvasNodeMaskEditDialog, type CanvasImageMaskEditPayload } from "@/app/(user)/canvas/components/canvas-node-mask-edit-dialog";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { IMAGE_MASK_EDIT_PROMPT_PREFIX } from "@/lib/image-reference-prompt";
+import { createZip } from "@/lib/zip";
 import {
     CreativeWorkflowWorkspace,
     type WorkflowExternalTaskFailure,
@@ -160,6 +161,7 @@ export default function ImagePage() {
     const [activeResultCategoryId, setActiveResultCategoryId] = useState<string | null>(null);
     const [workbenchLayout, setWorkbenchLayoutState] = useState<WorkbenchLayout>("side");
     const [promptDialogOpen, setPromptDialogOpen] = useState(false);
+    const [promptDialogMode, setPromptDialogMode] = useState<"prompt" | "image">("prompt");
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [maskEditTarget, setMaskEditTarget] = useState<{ image: GeneratedImage; model: string; channelId: string; quality: string; size: string; open: boolean } | null>(null);
     const [workflowDrawerOpen, setWorkflowDrawerOpen] = useState(false);
@@ -1246,7 +1248,7 @@ export default function ImagePage() {
                             openConfigDialog={openConfigDialog}
                             onLayoutChange={setWorkbenchLayout}
                             onPromptChange={setPrompt}
-                            onOpenPromptLibrary={() => setPromptDialogOpen(true)}
+                            onOpenPromptLibrary={(mode = "prompt") => { setPromptDialogMode(mode); setPromptDialogOpen(true); }}
                             onOpenAssetPicker={() => setAssetPickerOpen(true)}
                             onPastePrompt={() => void pastePromptFromClipboard()}
                             onClearPrompt={clearPrompt}
@@ -1339,7 +1341,7 @@ export default function ImagePage() {
                             openConfigDialog={openConfigDialog}
                             onLayoutChange={setWorkbenchLayout}
                             onPromptChange={setPrompt}
-                            onOpenPromptLibrary={() => setPromptDialogOpen(true)}
+                            onOpenPromptLibrary={(mode = "prompt") => { setPromptDialogMode(mode); setPromptDialogOpen(true); }}
                             onOpenAssetPicker={() => setAssetPickerOpen(true)}
                             onPastePrompt={() => void pastePromptFromClipboard()}
                             onClearPrompt={clearPrompt}
@@ -1405,7 +1407,7 @@ export default function ImagePage() {
                     event.target.value = "";
                 }}
             />
-            <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} />
+            <PromptSelectDialog open={promptDialogOpen} mode={promptDialogMode} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} onSelectImage={(item) => void insertPickedAsset({ kind: "image", dataUrl: item.coverUrl.trim(), title: item.title, source: "library" })} />
             <AssetPickerModal open={assetPickerOpen} defaultTab="my-assets" onInsert={(payload) => void insertPickedAsset(payload)} onClose={() => setAssetPickerOpen(false)} />
             {maskEditTarget ? (
                 <CanvasNodeMaskEditDialog
@@ -1469,7 +1471,7 @@ function WorkbenchPanel({
     openConfigDialog: (shouldPromptContinue?: boolean) => void;
     onLayoutChange: (layout: WorkbenchLayout) => void;
     onPromptChange: (value: string) => void;
-    onOpenPromptLibrary: () => void;
+    onOpenPromptLibrary: (mode?: "prompt" | "image") => void;
     onOpenAssetPicker: () => void;
     onPastePrompt: () => void;
     onClearPrompt: () => void;
@@ -1499,7 +1501,7 @@ function WorkbenchPanel({
                             />
                             <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
                                 <Button title="清空输入" icon={<Trash2 className="size-4" />} onClick={onClearPrompt} />
-                                <Button title="提示词库" icon={<BookOpen className="size-4" />} onClick={onOpenPromptLibrary} />
+                                <Button title="提示词库" icon={<BookOpen className="size-4" />} onClick={() => onOpenPromptLibrary("prompt")} />
                                 <Button title="我的素材" icon={<FolderPlus className="size-4" />} onClick={onOpenAssetPicker} />
                                 <Button
                                     title="参数配置"
@@ -1577,7 +1579,7 @@ function WorkbenchPanel({
                         <div className="flex flex-wrap gap-1">
                             <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={onPastePrompt}>读取剪贴板</Button>
                             <Button size="small" icon={<Trash2 className="size-3.5" />} onClick={onClearPrompt}>清空</Button>
-                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={onOpenPromptLibrary}>提示词库</Button>
+                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => onOpenPromptLibrary("prompt")}>提示词库</Button>
                             <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={onOpenAssetPicker}>我的素材</Button>
                         </div>
                         <Input.TextArea value={prompt} onChange={(event) => onPromptChange(event.target.value)} rows={6} placeholder="描述画面主体、风格、构图、光线和用途" />
@@ -1594,6 +1596,7 @@ function WorkbenchPanel({
                             <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={onPasteReferences}>剪切板</Button>
                             <Button size="small" icon={<Upload className="size-3.5" />} onClick={onUploadReferences}>上传</Button>
                             <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={onOpenAssetPicker}>从素材库选择</Button>
+                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => onOpenPromptLibrary("image")}>从提示词库选择</Button>
                         </div>
                         <ReferenceStrip references={references} onRemoveReference={onRemoveReference} uploadingCount={uploadingCount} />
                     </div>
@@ -1800,6 +1803,27 @@ function ResultsPanel({
     const allVisibleLogsSelected = Boolean(visibleLogs.length) && visibleLogs.every((log) => selectedLogIds.includes(log.id));
     const selectedImages = visibleLogs.flatMap((log) => selectedLogIds.includes(log.id) ? log.images.filter((image) => Boolean(image.dataUrl)) : []);
     const toggleVisibleLogs = () => onSelectedLogIdsChange(allVisibleLogsSelected ? selectedLogIds.filter((id) => !visibleLogs.some((log) => log.id === id)) : Array.from(new Set([...selectedLogIds, ...visibleLogs.map((log) => log.id)])));
+    const downloadSelectedImages = async () => {
+        if (selectedImages.length === 1) return onDownload(selectedImages[0], 0);
+        const hide = message.loading("正在下载...", 0);
+        try {
+            const files = (
+                await Promise.all(
+                    selectedImages.map(async (image, index) => {
+                        const dataUrl = await imageToDataUrl(image).catch(() => "");
+                        if (!dataUrl) return null;
+                        const file = await readRemoteImageFile(await fetch(dataUrl), `image-${index + 1}`, image.mimeType).catch(() => null);
+                        return file ? { name: file.name, data: file } : null;
+                    }),
+                )
+            ).filter((item): item is { name: string; data: File } => Boolean(item));
+            if (files.length) saveAs(await createZip(files), "生成图片.zip");
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "图片下载失败");
+        } finally {
+            hide();
+        }
+    };
     const createCategory = async () => {
         const name = categoryName.trim();
         if (!name) {
@@ -1857,7 +1881,7 @@ function ResultsPanel({
                     <Button size="small" icon={<CheckSquare className="size-3.5" />} disabled={!visibleLogs.length} onClick={toggleVisibleLogs}>
                         {allVisibleLogsSelected ? "取消" : "全选"}
                     </Button>
-                    <Button size="small" icon={<Download className="size-3.5" />} disabled={!selectedImages.length} onClick={() => selectedImages.forEach(onDownload)}>
+                    <Button size="small" icon={<Download className="size-3.5" />} disabled={!selectedImages.length} onClick={() => void downloadSelectedImages()}>
                         下载
                     </Button>
                     <Button size="small" danger icon={<Trash2 className="size-3.5" />} disabled={!selectedLogIds.length} onClick={onDeleteSelected}>

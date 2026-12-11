@@ -15,9 +15,12 @@ func ListPrompts(q model.Query) (model.PromptList, error) {
 	if err != nil {
 		return model.PromptList{}, err
 	}
-	tags, err := repository.ListPromptTags(q, categories)
-	if err != nil {
-		return model.PromptList{}, err
+	tags := []string{}
+	if !q.SkipTags {
+		tags, err = repository.ListPromptTags(q, categories)
+		if err != nil {
+			return model.PromptList{}, err
+		}
 	}
 	return model.PromptList{Items: items, Tags: tags, Categories: visiblePromptCategoryCodes(categories, q), Total: int(total)}, nil
 }
