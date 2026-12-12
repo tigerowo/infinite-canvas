@@ -2,16 +2,19 @@
 
 import { CheckCircleOutlined, DeleteOutlined, FormatPainterOutlined, LoadingOutlined, PlusOutlined, ReloadOutlined, SaveOutlined } from "@ant-design/icons";
 import { json } from "@codemirror/lang-json";
-import { App, Button, Card, Col, Drawer, Flex, Form, Input, InputNumber, Modal, Row, Segmented, Select, Space, Switch, Table, Tabs, Tag, Typography } from "antd";
+import { App, Button, Col, Flex, Form, Input, InputNumber, Modal, Popconfirm, Row, Segmented, Select, Space, Switch, Table, Tag, Typography } from "antd";
+import { Code2, Database, ExternalLink, FileText, Plus, RefreshCw, ScrollText, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
+import { nanoid } from "nanoid";
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useState } from "react";
 import { EditorView } from "@uiw/react-codemirror";
 
 import { ChannelModelSelectorModal } from "@/components/channel-model-selector-modal";
+import { ChannelPresetPicker } from "@/components/channel-preset-picker";
 import { videoResolutionOptions } from "@/components/video-settings-panel";
 import type { WorkflowChannelSettings } from "@/components/workflow/workflow-channel-pane";
 import { useAutoDLWorkflowNames } from "@/hooks/use-autodl-workflow";
-import { isWorkflowProtocol, modelChannelApiKeyUrls, modelChannelDefaultBaseUrls, modelChannelProtocolOptions } from "@/lib/model-channel";
+import { isWorkflowProtocol, modelChannelApiKeyUrls, modelChannelDefaultBaseUrls, modelChannelProtocolOptions, presetChannelCards } from "@/lib/model-channel";
 import { startTokenDanceOAuth } from "@/lib/tokendance-oauth";
 import { fetchAdminSettings, fetchChannelModels, measureAdminStorageProvider, saveAdminSettings, testChannelModel, type AdminModelChannel, type AdminModelCost, type AdminSettings, type AdminStorageProvider } from "@/services/api/admin";
 import { clearStorageConfigCache as clearMediaStorageConfigCache } from "@/services/file-storage";
@@ -60,20 +63,20 @@ const emptyS3StorageProvider: AdminStorageProvider = { id: "", name: "", type: "
 const emptyWebDAVStorageProvider: AdminStorageProvider = { ...emptyS3StorageProvider, name: "", type: "webdav", region: "", allowPrivateNetwork: false };
 
 type SettingsTabKey = "public" | "private";
-type EditorMode = "visual" | "json";
+type SettingsSectionKey = "channels" | "models" | "prompts" | "auth" | "storage" | "system" | "json";
 
 export default function AdminSettingsPage() {
     const token = useUserStore((state) => state.token);
     const { message } = App.useApp();
     const [form] = Form.useForm<AdminSettings>();
-    const [activeTab, setActiveTab] = useState<SettingsTabKey>("public");
-    const [editorMode, setEditorMode] = useState<Record<SettingsTabKey, EditorMode>>({ public: "visual", private: "visual" });
+    const [activeSection, setActiveSection] = useState<SettingsSectionKey>("channels");
+    const [jsonTab, setJsonTab] = useState<SettingsTabKey>("public");
     const [jsonText, setJsonText] = useState<Record<SettingsTabKey, string>>({ public: "", private: "" });
     const [channels, setChannels] = useState<AdminModelChannel[]>([]);
-    const [channelForm] = Form.useForm<AdminModelChannel>();
-    const [editingChannelIndex, setEditingChannelIndex] = useState<number | null>(null);
-    const [isChannelDrawerOpen, setIsChannelDrawerOpen] = useState(false);
-    const [workflowChannelDraft, setWorkflowChannelDraft] = useState<AdminModelChannel>(emptyChannel);
+    const [savedChannels, setSavedChannels] = useState<AdminModelChannel[]>([]);
+    const [savedSnapshot, setSavedSnapshot] = useState<AdminSettings | null>(null);
+    const [activeChannelIndex, setActiveChannelIndex] = useState(0);
+    const [isWorkflowModalOpen, setIsWorkflowModalOpen] = useState(false);
     const [testChannelIndex, setTestChannelIndex] = useState<number | null>(null);
     const [testKeyword, setTestKeyword] = useState("");
     const [selectedTestModels, setSelectedTestModels] = useState<string[]>([]);
@@ -81,10 +84,11 @@ export default function AdminSettingsPage() {
     const [testResults, setTestResults] = useState<Record<string, { status: "success" | "error"; duration?: string; message: string }>>({});
     const [isModelSelectorOpen, setIsModelSelectorOpen] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
+    const [hasLoaded, setHasLoaded] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [measuringProviderIndex, setMeasuringProviderIndex] = useState<number | null>(null);
     const [modelCosts, setModelCosts] = useState<AdminModelCost[]>([]);
-    const [knownModels, setKnownModels] = useState<string[]>([]);
+
     const publicModels = Form.useWatch(["public", "modelChannel", "availableModels"], form) || [];
     const publicVideoModels = useMemo(() => new Set(filterChannelModelsByCapability(channels, "video", publicModels)), [channels, publicModels]);
     const orderedPublicModels = useMemo(() => uniqueModels([
@@ -94,31 +98,114 @@ export default function AdminSettingsPage() {
     ]), [channels, publicModels, publicVideoModels]);
     const publicWorkflows = Form.useWatch(["public", "modelChannel", "availableWorkflows"], form) || [];
     const storageProviders = Form.useWatch(["private", "storage", "providers"], form) || [];
-    const channelProtocol = Form.useWatch("protocol", channelForm);
-    const channelBaseUrl = Form.useWatch("baseUrl", channelForm);
-    const modelLabel = useAutoDLWorkflowNames([...channels, { protocol: channelProtocol, baseUrl: channelBaseUrl }]);
+    const activeChannel = channels[activeChannelIndex];
+    const findMatchedSavedChannel = (channel: AdminModelChannel) => {
+        const index = savedChannels.findIndex(
+            (item) => Boolean(channel.id && item.id === channel.id && item.protocol === channel.protocol && normalizeBaseUrl(item.baseUrl) === normalizeBaseUrl(channel.baseUrl)),
+        );
+        return index >= 0 ? { channel: savedChannels[index], index } : null;
+    };
+    const activeMatchedSaved = activeChannel ? findMatchedSavedChannel(activeChannel) : null;
+    const activeBaseUrl = normalizeBaseUrl(activeChannel?.baseUrl);
+    const activeApiKeyUrl = presetChannelCards.find((preset) => preset.protocol === activeChannel?.protocol && preset.baseUrl && preset.baseUrl === activeBaseUrl)?.apiKeyUrl
+        || (activeChannel ? modelChannelApiKeyUrls[activeChannel.protocol] : undefined);
+    const modelLabel = useAutoDLWorkflowNames(channels);
     const publicModelLabel = (model: string) => modelLabel(model, channels.find((channel) => channel.protocol === "autodl" && channel.models.includes(model)));
-    const channelApiKeyUrl = channelProtocol ? modelChannelApiKeyUrls[channelProtocol] : undefined;
     const channelModels = useMemo(() => collectChannelModels(channels), [channels]);
     const channelWorkflows = useMemo(() => collectChannelWorkflows(channels), [channels]);
-    const channelTableData = useMemo(() => channels.map((channel, index) => ({ ...channel, _index: index, _rowKey: `${index}-${channel.name}-${channel.baseUrl}` })), [channels]);
-    const activeMode = editorMode[activeTab];
-    const activeJsonText = jsonText[activeTab];
-    const jsonError = activeMode === "json" ? getJsonError(activeJsonText) : "";
+    const activeJsonText = jsonText[jsonTab];
+    const jsonError = activeSection === "json" ? getJsonError(activeJsonText) : "";
+    const navSections = [
+        { key: "channels" as const, label: "模型渠道", icon: SlidersHorizontal, activeDot: channels.some((item) => item.enabled) },
+        { key: "models" as const, label: "模型与算力", icon: Sparkles, activeDot: false },
+        { key: "prompts" as const, label: "系统提示词", icon: FileText, activeDot: false },
+        { key: "auth" as const, label: "权限与登录", icon: ShieldCheck, activeDot: false },
+        { key: "storage" as const, label: "数据存储", icon: Database, activeDot: storageProviders.some((item) => item?.enabled) },
+        { key: "system" as const, label: "日志与同步", icon: ScrollText, activeDot: false },
+    ];
+
+    const updateChannels = (next: AdminModelChannel[]) => {
+        setChannels(next);
+        form.setFieldValue(["private", "channels"], next);
+    };
+
+    const addChannel = (initial: Partial<AdminModelChannel> = {}) => {
+        const next = [...channels, normalizeChannel({ ...emptyChannel, id: `channel-${nanoid(16)}`, ...initial })];
+        updateChannels(next);
+        setActiveChannelIndex(next.length - 1);
+    };
+
+    const patchActiveChannel = (patch: Partial<AdminModelChannel>) => {
+        if (!activeChannel) return;
+        const nextProtocol = patch.protocol ?? activeChannel.protocol;
+        const nextBaseUrl = patch.baseUrl ?? activeChannel.baseUrl;
+        const endpointChanged = nextProtocol !== activeChannel.protocol || normalizeBaseUrl(nextBaseUrl) !== normalizeBaseUrl(activeChannel.baseUrl);
+        const nextChannel = endpointChanged ? { ...activeChannel, ...patch, apiKey: "", uploadApiKey: "" } : { ...activeChannel, ...patch };
+        updateChannels(channels.map((item, index) => (index === activeChannelIndex ? nextChannel : item)));
+    };
+
+    const removeActiveChannel = () => {
+        const next = channels.filter((_, index) => index !== activeChannelIndex);
+        updateChannels(next);
+        setActiveChannelIndex(Math.max(0, Math.min(activeChannelIndex, Math.max(next.length - 1, 0))));
+    };
 
     const loadSettings = async () => {
         if (!token) return;
         setIsLoading(true);
         try {
             const data = normalizeSettings(await fetchAdminSettings(token));
-            form.setFieldsValue(data);
-            setChannels(data.private.channels);
-            setModelCosts(data.public.modelChannel.modelCosts);
-            setKnownModels(collectKnownModels(data));
+            let loadedChannels = data.private.channels;
+            let oauthTargetIndex: number | null = null;
+            const url = new URL(window.location.href);
+            const flow = url.searchParams.get("tokendance_oauth");
+            const storageKey = flow ? `tokendance:oauth-result:${flow}` : "";
+            const raw = storageKey ? sessionStorage.getItem(storageKey) : null;
+            if (raw) {
+                try {
+                    const result = JSON.parse(raw) as { key?: string; draft?: Partial<AdminModelChannel>; editingChannelIndex?: number | null };
+                    if (!result.key || !result.draft) throw new Error("TokenDance 授权结果不完整");
+                    const channel = normalizeChannel({ ...result.draft, apiKey: result.key });
+                    const isExistingChannel = typeof result.editingChannelIndex === "number";
+                    const byIdIndex = channel.id ? loadedChannels.findIndex((item) => item.id === channel.id) : -1;
+                    if (isExistingChannel) {
+                        if (byIdIndex < 0) {
+                            message.warning("原渠道已不存在，未写入 TokenDance API Key");
+                        } else {
+                            loadedChannels = loadedChannels.map((item, idx) => (idx === byIdIndex ? channel : item));
+                            oauthTargetIndex = byIdIndex;
+                            setActiveSection("channels");
+                            message.success("TokenDance 登录成功，API Key 已填入，请点击保存设置");
+                        }
+                    } else {
+                        const targetIndex = byIdIndex >= 0 ? byIdIndex : loadedChannels.length;
+                        loadedChannels = byIdIndex >= 0
+                            ? loadedChannels.map((item, idx) => (idx === byIdIndex ? channel : item))
+                            : [...loadedChannels, channel];
+                        oauthTargetIndex = targetIndex;
+                        setActiveSection("channels");
+                        message.success("TokenDance 登录成功，API Key 已填入，请点击保存设置");
+                    }
+                } catch (error) {
+                    message.error(error instanceof Error ? error.message : "TokenDance 授权结果读取失败");
+                } finally {
+                    sessionStorage.removeItem(storageKey);
+                    url.searchParams.delete("tokendance_oauth");
+                    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+                }
+            }
+            const nextData = { ...data, private: { ...data.private, channels: loadedChannels } };
+            form.setFieldsValue(nextData);
+            setChannels(loadedChannels);
+            setSavedChannels(data.private.channels);
+            setSavedSnapshot(data);
+            setActiveChannelIndex((current) => oauthTargetIndex ?? Math.max(0, Math.min(current, Math.max(loadedChannels.length - 1, 0))));
+            setModelCosts(nextData.public.modelChannel.modelCosts);
             setJsonText({
-                public: JSON.stringify(data.public, null, 2),
-                private: JSON.stringify(data.private, null, 2),
+                public: JSON.stringify(nextData.public, null, 2),
+                private: JSON.stringify(nextData.private, null, 2),
             });
+            setHasLoaded(true);
         } catch (error) {
             message.error(error instanceof Error ? error.message : "读取设置失败");
         } finally {
@@ -130,47 +217,69 @@ export default function AdminSettingsPage() {
         void loadSettings();
     }, [token]);
 
-    useEffect(() => {
-        if (!token) return;
-        const url = new URL(window.location.href);
-        const flow = url.searchParams.get("tokendance_oauth");
-        const storageKey = flow ? `tokendance:oauth-result:${flow}` : "";
-        const raw = storageKey ? sessionStorage.getItem(storageKey) : null;
-        if (!raw) return;
-
-        try {
-            const result = JSON.parse(raw) as {
-                key?: string;
-                draft?: Partial<AdminModelChannel>;
-                editingChannelIndex?: number | null;
+    const selectSection = (next: SettingsSectionKey) => {
+        if (next === activeSection) return;
+        if (next === "json") {
+            const raw = form.getFieldsValue(true) as AdminSettings;
+            const current = normalizeSettings({ ...raw, private: { ...raw.private, channels } });
+            const privateForJson = {
+                ...current.private,
+                channels: current.private.channels.map((ch) => {
+                    const snap = savedSnapshot?.private.channels.find((item) => item.id && item.id === ch.id && item.protocol === ch.protocol && normalizeBaseUrl(item.baseUrl) === normalizeBaseUrl(ch.baseUrl));
+                    return snap ? { ...ch, apiKey: ch.apiKey === snap.apiKey ? "" : ch.apiKey, uploadApiKey: ch.uploadApiKey === snap.uploadApiKey ? "" : ch.uploadApiKey } : ch;
+                }),
             };
-            if (!result.key || !result.draft) throw new Error("TokenDance 授权结果不完整");
-
-            const channel = normalizeChannel({ ...result.draft, apiKey: result.key });
-            setActiveTab("private");
-            setEditingChannelIndex(typeof result.editingChannelIndex === "number" ? result.editingChannelIndex : null);
-            channelForm.setFieldsValue(channel);
-            setWorkflowChannelDraft(channel);
-            setIsChannelDrawerOpen(true);
-            rememberModels(channel.models);
-            message.success("TokenDance 登录成功，API Key 已填入");
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "TokenDance 授权结果读取失败");
-        } finally {
-            sessionStorage.removeItem(storageKey);
-            url.searchParams.delete("tokendance_oauth");
-            window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+            setJsonText({
+                public: JSON.stringify(current.public, null, 2),
+                private: JSON.stringify(privateForJson, null, 2),
+            });
+            setActiveSection("json");
+            return;
         }
-    }, [channelForm, message, token]);
+        if (activeSection === "json") {
+            const publicSetting = parseTabJson("public", jsonText.public);
+            if (!publicSetting) return void message.error("公开配置 JSON 格式不正确");
+            const privateSetting = parseTabJson("private", jsonText.private);
+            if (!privateSetting) return void message.error("私有配置 JSON 格式不正确");
+            const nextSettings = mergeChannelApiKeys(savedSnapshot?.private.channels || [], normalizeSettings({ public: publicSetting, private: privateSetting }));
+            form.setFieldsValue(nextSettings);
+            setChannels(nextSettings.private.channels);
+            setActiveChannelIndex((current) => Math.max(0, Math.min(current, Math.max(nextSettings.private.channels.length - 1, 0))));
+            setModelCosts(nextSettings.public.modelChannel.modelCosts);
+        }
+        setActiveSection(next);
+    };
 
-    const changeTab = (nextTab: SettingsTabKey) => {
-        setActiveTab(nextTab);
+    const validateChannels = (list: AdminModelChannel[]) => {
+        for (let i = 0; i < list.length; i += 1) {
+            const ch = normalizeChannel(list[i]);
+            const matched = findMatchedSavedChannel(ch);
+            if (!ch.name.trim()) return { index: i, error: "请输入渠道名称" };
+            if (ch.protocol === "comfyui") continue;
+            if (ch.protocol === "runninghub") {
+                if (!ch.baseUrl.trim() || (!ch.apiKey.trim() && !matched)) {
+                    return { index: i, error: "请填写 RunningHub Base URL 和积分 API Key" };
+                }
+                continue;
+            }
+            if (!ch.baseUrl.trim()) return { index: i, error: `请填写渠道「${ch.name}」的接口地址` };
+            if (!matched && !ch.apiKey.trim()) return { index: i, error: `请填写渠道「${ch.name}」的 API Key` };
+        }
+        return null;
     };
 
     const saveSettings = async () => {
-        if (!token) return;
-        const values = await collectSettings(form, editorMode, jsonText, message);
-        if (!values) {
+        if (!token || !hasLoaded || isLoading || measuringProviderIndex !== null) return;
+        const values = collectSettings(form, activeSection === "json", jsonText, channels, message);
+        if (!values) return;
+        const invalid = validateChannels(values.private.channels);
+        if (invalid) {
+            if (activeSection !== "json") {
+                setActiveSection("channels");
+                if (invalid.index !== activeChannelIndex) setIsWorkflowModalOpen(false);
+                setActiveChannelIndex(invalid.index);
+            }
+            message.error(invalid.error);
             return;
         }
         setIsSaving(true);
@@ -181,11 +290,13 @@ export default function AdminSettingsPage() {
             const merged = mergeChannelApiKeys(values.private.channels, saved);
             form.setFieldsValue(merged);
             setChannels(merged.private.channels);
+            setSavedChannels(saved.private.channels);
+            setSavedSnapshot(merged);
+            setActiveChannelIndex((current) => Math.max(0, Math.min(current, Math.max(merged.private.channels.length - 1, 0))));
             setModelCosts(merged.public.modelChannel.modelCosts);
-            rememberKnownModels(merged);
             setJsonText({
-                public: JSON.stringify(merged.public, null, 2),
-                private: JSON.stringify(merged.private, null, 2),
+                public: JSON.stringify(saved.public, null, 2),
+                private: JSON.stringify(saved.private, null, 2),
             });
             await useConfigStore.getState().loadPublicSettings().catch(() => undefined);
             message.success("已保存");
@@ -196,27 +307,6 @@ export default function AdminSettingsPage() {
         }
     };
 
-    const toggleMode = (tab: SettingsTabKey, nextMode: EditorMode) => {
-        if (nextMode === "json") {
-            setJsonText((current) => ({
-                ...current,
-                [tab]: JSON.stringify(tab === "public" ? normalizePublicSetting(form.getFieldValue(["public"]) as Partial<AdminSettings["public"]>) : normalizePrivateSetting(form.getFieldValue(["private"]) as Partial<AdminSettings["private"]>), null, 2),
-            }));
-            setEditorMode((current) => ({ ...current, [tab]: nextMode }));
-            return;
-        }
-        const parsed = parseTabJson(tab, jsonText[tab]);
-        if (!parsed) {
-            message.error("JSON 格式不正确");
-            return;
-        }
-        form.setFieldsValue({ [tab]: parsed } as Partial<AdminSettings>);
-        if (tab === "private") setChannels((parsed as AdminSettings["private"]).channels);
-        if (tab === "public") setModelCosts((parsed as AdminSettings["public"]).modelChannel.modelCosts);
-        rememberKnownModels({ ...normalizeSettings(form.getFieldsValue(true) as AdminSettings), [tab]: parsed });
-        setEditorMode((current) => ({ ...current, [tab]: nextMode }));
-    };
-
     const formatJson = (tab: SettingsTabKey) => {
         const parsed = parseTabJson(tab, jsonText[tab]);
         if (!parsed) {
@@ -224,86 +314,47 @@ export default function AdminSettingsPage() {
             return;
         }
         if (tab === "public") setModelCosts((parsed as AdminSettings["public"]).modelChannel.modelCosts);
-        setJsonText((current) => ({
-            ...current,
-            [tab]: JSON.stringify(parsed, null, 2),
-        }));
-    };
-
-    const openChannelDrawer = (index: number | null) => {
-        setEditingChannelIndex(index);
-        setIsChannelDrawerOpen(true);
-        const channel = index === null ? emptyChannel : normalizeChannel(channels[index]);
-        channelForm.setFieldsValue(channel);
-        setWorkflowChannelDraft(channel);
-        rememberModels(channel.models);
-    };
-
-    const closeChannelDrawer = () => {
-        setIsChannelDrawerOpen(false);
-        setEditingChannelIndex(null);
-        channelForm.resetFields();
+        setJsonText((current) => ({ ...current, [tab]: JSON.stringify(parsed, null, 2) }));
     };
 
     const loginTokenDance = () => {
+        if (!activeChannel) return;
+        const savedIdIndex = activeChannel.id ? savedChannels.findIndex((item) => item.id === activeChannel.id) : -1;
         void startTokenDanceOAuth({
             target: "admin",
-            draft: channelForm.getFieldsValue(true) as unknown as Record<string, unknown>,
-            editingChannelIndex,
+            draft: activeChannel as unknown as Record<string, unknown>,
+            editingChannelIndex: savedIdIndex >= 0 ? savedIdIndex : null,
         }).catch((error) => message.error(error instanceof Error ? error.message : "TokenDance 登录失败"));
     };
 
-    const saveChannel = async () => {
-        const values = await channelForm.validateFields();
-        const channel = normalizeChannel(isWorkflowProtocol(values.protocol) ? { ...workflowChannelDraft, ...channelForm.getFieldsValue(true), ...values } : { ...values, modelCapabilities: channelForm.getFieldValue("modelCapabilities"), parameterTranslation: channelForm.getFieldValue("parameterTranslation") });
-        if (channel.protocol === "runninghub" && (!channel.baseUrl.trim() || (!channel.apiKey.trim() && editingChannelIndex === null))) {
-            message.error("请填写 RunningHub Base URL 和积分 API Key");
-            return;
-        }
-        rememberModels(channel.models);
-        const nextChannels = [...channels];
-        if (editingChannelIndex === null) nextChannels.push(channel);
-        else nextChannels[editingChannelIndex] = channel;
-        await persistChannels(nextChannels);
-        closeChannelDrawer();
-    };
-
     const fetchChannelModelList = async () => {
-        if (!token) return;
-        const channel = channelForm.getFieldsValue();
-        if (!channel?.baseUrl) {
+        if (!token || !activeChannel) return;
+        const channel = normalizeChannel(activeChannel);
+        if (!channel.baseUrl.trim()) {
             message.warning("请先填写接口地址");
             return;
         }
-        if (editingChannelIndex === null && !channel?.apiKey) {
+        const matched = findMatchedSavedChannel(channel);
+        if (!matched && !channel.apiKey.trim()) {
             message.warning("请先填写 API Key");
             return;
         }
-        return fetchChannelModels(token, { index: editingChannelIndex ?? undefined, channel: normalizeChannel(channel) });
+        return fetchChannelModels(token, { index: matched?.index, channel });
     };
-
-    const openChannelModelSelector = () => setIsModelSelectorOpen(true);
-
-    const closeChannelModelSelector = () => setIsModelSelectorOpen(false);
 
     const confirmChannelModelSelector = (models: string[], modelCapabilities: ModelCapabilities, parameterTranslation: string) => {
-        channelForm.setFieldsValue({ models, modelCapabilities, parameterTranslation });
-        rememberModels(models);
-        closeChannelModelSelector();
+        patchActiveChannel({ models, modelCapabilities, parameterTranslation });
+        setIsModelSelectorOpen(false);
     };
-
-    function rememberModels(models: string[]) {
-        setKnownModels((current) => uniqueModels([...current, ...models]));
-    }
-
-    function rememberKnownModels(settings: AdminSettings) {
-        rememberModels(collectKnownModels(settings));
-    }
 
     const openTestDialog = (index: number) => {
         const channel = normalizeChannel(channels[index]);
         if (!channel.baseUrl || channel.models.length === 0) {
             message.warning("请先填写接口地址和至少一个模型");
+            return;
+        }
+        if (!findMatchedSavedChannel(channel) && !channel.apiKey.trim()) {
+            message.warning("请先填写 API Key");
             return;
         }
         setTestChannelIndex(index);
@@ -322,13 +373,13 @@ export default function AdminSettingsPage() {
     };
 
     const testModelOnline = async (model: string) => {
-        if (testChannelIndex === null) return;
-        if (!token) return;
+        if (testChannelIndex === null || !token) return;
         const channel = normalizeChannel(channels[testChannelIndex]);
+        const matched = findMatchedSavedChannel(channel);
         setTestingModels((current) => [...current, model]);
         try {
             const startedAt = performance.now();
-            const result = await testChannelModel(token, { index: testChannelIndex, channel, model });
+            const result = await testChannelModel(token, { index: matched?.index, channel, model });
             setTestResults((current) => ({ ...current, [model]: { status: "success", duration: `${((performance.now() - startedAt) / 1000).toFixed(2)}s`, message: result } }));
         } catch (error) {
             setTestResults((current) => ({ ...current, [model]: { status: "error", message: error instanceof Error ? error.message : "测试失败" } }));
@@ -346,41 +397,35 @@ export default function AdminSettingsPage() {
     const testChannel = testChannelIndex === null ? null : normalizeChannel(channels[testChannelIndex]);
     const testModels = (testChannel?.models || []).filter((model) => `${model} ${modelLabel(model, testChannel)}`.toLowerCase().includes(testKeyword.trim().toLowerCase()));
 
-    async function persistChannels(nextChannels: AdminModelChannel[]) {
-        if (!token) throw new Error("请先登录");
-        const values = normalizeSettings(form.getFieldsValue(true) as AdminSettings);
-        const nextChannelModels = collectChannelModels(nextChannels);
-        const nextChannelWorkflows = collectChannelWorkflows(nextChannels);
-        const nextSettings = normalizeSettings({
-            ...values,
-            public: { ...values.public, modelChannel: { ...values.public.modelChannel, availableModels: filterModels(values.public.modelChannel.availableModels, nextChannelModels), availableWorkflows: filterModels(values.public.modelChannel.availableWorkflows, nextChannelWorkflows.map((item) => item.value)) } },
-            private: { ...values.private, channels: nextChannels },
-        });
-        const saved = normalizeSettings(await saveAdminSettings(token, nextSettings));
-        clearImageStorageConfigCache();
-        clearMediaStorageConfigCache();
-        const merged = mergeChannelApiKeys(nextChannels, saved);
-        setChannels(merged.private.channels);
-        setModelCosts(merged.public.modelChannel.modelCosts);
-        rememberKnownModels(merged);
-        form.setFieldsValue(merged);
-        setJsonText({
-            public: JSON.stringify(merged.public, null, 2),
-            private: JSON.stringify(merged.private, null, 2),
-        });
-        await useConfigStore.getState().loadPublicSettings().catch(() => undefined);
-        message.success("已保存");
-    }
-
     async function measureStorageProviderAt(index: number) {
         if (!token) return;
         const provider = normalizeStorageProvider(form.getFieldValue(["private", "storage", "providers", index]));
+        const savedProviderIndex = provider.id ? (savedSnapshot?.private.storage.providers || []).findIndex((item) => item.id === provider.id) : -1;
+        if (savedProviderIndex < 0) {
+            message.warning("请先保存该存储配置后再统计容量");
+            return;
+        }
         setMeasuringProviderIndex(index);
         try {
-            const result = await measureAdminStorageProvider(token, { index, provider });
-            const next = normalizeSettings(await fetchAdminSettings(token));
-            form.setFieldsValue(next);
-            setJsonText({ public: JSON.stringify(next.public, null, 2), private: JSON.stringify(next.private, null, 2) });
+            const result = await measureAdminStorageProvider(token, { index: savedProviderIndex, provider });
+            const currentProviders = (form.getFieldValue(["private", "storage", "providers"]) || []) as AdminStorageProvider[];
+            const targetIndex = currentProviders.findIndex((item) => item?.id === provider.id);
+            if (targetIndex < 0) return;
+            const path = ["private", "storage", "providers", targetIndex];
+            form.setFieldValue([...path, "capacityBytes"], result.bytes);
+            form.setFieldValue([...path, "capacityCheckedAt"], result.checkedAt);
+            form.setFieldValue([...path, "capacityExceeded"], result.overLimit);
+            if (result.overLimit) form.setFieldValue([...path, "enabled"], false);
+            setSavedSnapshot((prev) => prev ? {
+                ...prev,
+                private: {
+                    ...prev.private,
+                    storage: {
+                        ...prev.private.storage,
+                        providers: prev.private.storage.providers.map((item) => item.id === provider.id ? { ...item, capacityBytes: result.bytes, capacityCheckedAt: result.checkedAt, capacityExceeded: result.overLimit, enabled: result.overLimit ? false : item.enabled } : item),
+                    },
+                },
+            } : prev);
             message.success(`容量统计完成：${formatStorageBytes(result.bytes)}${result.overLimit ? "，已达到上限并禁用" : ""}`);
         } catch (error) {
             message.error(error instanceof Error ? error.message : "容量统计失败");
@@ -390,768 +435,782 @@ export default function AdminSettingsPage() {
     }
 
     return (
-        <main className="p-3 md:p-6">
-            <Flex vertical gap={16}>
-                <Card variant="borderless">
-                    <Flex justify="space-between" align="center" gap={16} wrap>
-                        <Tabs
-                            activeKey={activeTab}
-                            onChange={(key) => changeTab(key as SettingsTabKey)}
-                            items={[
-                                { key: "public", label: "公开配置（对外暴露）" },
-                                { key: "private", label: "私有配置（不会对外暴露）" },
-                            ]}
-                        />
-                        <Space>
-                            <Button icon={<ReloadOutlined />} loading={isLoading} onClick={() => void loadSettings()}>
-                                刷新
-                            </Button>
-                            <Button type="primary" icon={<SaveOutlined />} loading={isSaving} onClick={() => void saveSettings()}>
-                                保存设置
-                            </Button>
-                        </Space>
-                    </Flex>
-                </Card>
+        <main className="h-full p-3 md:p-5">
+            <div className="flex h-full min-h-[540px] flex-col overflow-hidden rounded-xl border border-stone-200 bg-[var(--ant-color-bg-container)] dark:border-stone-800">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 px-5 py-3 dark:border-stone-800">
+                    <span className="text-xs text-stone-500 dark:text-stone-400">
+                        共 {channels.length} 个渠道 · {publicModels.length} 个开放模型{publicWorkflows.length ? ` · ${publicWorkflows.length} 条开放工作流` : ""}
+                    </span>
+                    <Space>
+                        <Button icon={<ReloadOutlined />} loading={isLoading} onClick={() => void loadSettings()}>
+                            刷新
+                        </Button>
+                        <Button type="primary" icon={<SaveOutlined />} loading={isSaving} disabled={!hasLoaded || isLoading || measuringProviderIndex !== null} onClick={() => void saveSettings()}>
+                            保存设置
+                        </Button>
+                    </Space>
+                </div>
 
-                <Card variant="borderless">
-                    <Flex justify="space-between" align="center" gap={16} wrap style={{ marginBottom: 16 }}>
-                        <Segmented
-                            value={activeMode}
-                            onChange={(value) => toggleMode(activeTab, value as EditorMode)}
-                            options={[
-                                { label: "可视化编辑", value: "visual" },
-                                { label: "手动编辑 JSON", value: "json" },
-                            ]}
-                        />
-                        {activeMode === "json" ? (
-                            <Space>
-                                {jsonError ? (
-                                    <Tag color="error">{jsonError}</Tag>
-                                ) : (
-                                    <Tag color="success" icon={<CheckCircleOutlined />}>
-                                        JSON 格式正确
-                                    </Tag>
-                                )}
-                                <Button icon={<FormatPainterOutlined />} onClick={() => formatJson(activeTab)}>
-                                    格式化
-                                </Button>
-                            </Space>
-                        ) : (
-                            <Typography.Text type="secondary">{activeTab === "public" ? "这些配置会暴露给前端读取" : "这些配置只会在后台保存"}</Typography.Text>
-                        )}
-                    </Flex>
+                <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+                    <aside className="flex shrink-0 gap-1 overflow-x-auto border-b border-stone-200 px-3 py-2.5 md:w-44 md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:p-3 dark:border-stone-800">
+                        {navSections.map(({ key, label, icon: Icon, activeDot }) => (
+                            <button
+                                key={key}
+                                type="button"
+                                onClick={() => selectSection(key)}
+                                className={`flex shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                                    activeSection === key
+                                        ? "bg-stone-200/80 text-stone-950 dark:bg-white/[0.08] dark:text-white"
+                                        : "text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-stone-400 dark:hover:bg-white/[0.04] dark:hover:text-white"
+                                }`}
+                            >
+                                <Icon className="size-4 shrink-0" />
+                                <span className="whitespace-nowrap">{label}</span>
+                                {activeDot ? <span className="ml-auto size-1.5 shrink-0 rounded-full bg-emerald-500" /> : null}
+                            </button>
+                        ))}
+                        <div className="my-1 hidden border-t border-stone-200 md:block dark:border-stone-800" />
+                        <button
+                            type="button"
+                            onClick={() => selectSection("json")}
+                            className={`flex shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                                activeSection === "json"
+                                    ? "bg-stone-200/80 text-stone-950 dark:bg-white/[0.08] dark:text-white"
+                                    : "text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-stone-400 dark:hover:bg-white/[0.04] dark:hover:text-white"
+                            }`}
+                        >
+                            <Code2 className="size-4 shrink-0" />
+                            <span className="whitespace-nowrap">JSON 配置</span>
+                        </button>
+                    </aside>
 
-                    {activeTab === "public" ? (
-                        activeMode === "visual" ? (
-                            <Form form={form} layout="vertical" initialValues={emptySettings} requiredMark={false}>
-                                <Row gutter={16}>
-                                    <Col span={24}>
-                                        <Form.Item name={["public", "modelChannel", "availableModels"]} label="系统可用模型(请先在私有配置里配置渠道)" extra="可选项来自已启用渠道中选择的模型，最终开放哪些模型由这里勾选决定">
-                                            <Select mode="multiple" showSearch={{ optionFilterProp: ["label", "value"] }} placeholder="请选择系统可用模型" options={channelModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
-                                        </Form.Item>
-                                        <Form.Item name={["public", "modelChannel", "availableWorkflows"]} label="系统可用工作流" extra="先在私有渠道启用工作流，再在这里勾选对用户开放的工作流">
-                                            <Select mode="multiple" showSearch={{ optionFilterProp: ["label", "value"] }} placeholder="请选择系统可用工作流" options={channelWorkflows} />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col xs={24} md={6}>
-                                        <Form.Item name={["public", "modelChannel", "defaultModel"]} label="默认模型">
-                                            <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col xs={24} md={6}>
-                                        <Form.Item name={["public", "modelChannel", "defaultImageModel"]} label="默认图片模型">
-                                            <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col xs={24} md={6}>
-                                        <Form.Item name={["public", "modelChannel", "defaultVideoModel"]} label="默认视频模型">
-                                            <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col xs={24} md={6}>
-                                        <Form.Item name={["public", "modelChannel", "defaultTextModel"]} label="默认文本模型">
-                                            <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col span={24}>
-                                        <Typography.Title level={5}>内置/系统提示词</Typography.Title>
-                                        <Row gutter={16}>
-                                            <Col xs={24} md={12}>
-                                                <Form.Item name={["public", "modelChannel", "systemPrompts", "image"]} label="生图系统提示词">
-                                                    <Input.TextArea rows={4} placeholder="会自动追加在生图提示词前，不在输入框中展示" />
+                    {activeSection === "channels" ? (
+                        <aside className="flex min-h-0 shrink-0 flex-col border-b border-stone-200 md:w-48 md:border-r md:border-b-0 dark:border-stone-800">
+                            <div className="flex shrink-0 items-center justify-between px-3 pt-3 pb-2">
+                                <span className="text-xs font-medium text-stone-500 dark:text-stone-400">渠道</span>
+                                <Button type="text" size="small" icon={<Plus className="size-3.5" />} title="新增渠道" aria-label="新增渠道" onClick={() => addChannel()} />
+                            </div>
+                            <div className="thin-scrollbar flex max-h-44 min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 pb-3 md:max-h-none">
+                                {channels.map((channel, index) => {
+                                    const selected = index === activeChannelIndex;
+                                    const workflow = isWorkflowProtocol(channel.protocol);
+                                    const matched = Boolean(findMatchedSavedChannel(channel));
+                                    const ready = workflow ? Boolean((channel.workflows || []).some((entry) => entry.enabled)) : Boolean(channel.enabled && channel.baseUrl.trim() && (channel.apiKey.trim() || matched));
+                                    const countLabel = workflow ? `${(channel.workflows || []).filter((entry) => entry.enabled).length}/${(channel.workflows || []).length} 工作流` : `${channel.models.length} 模型`;
+                                    return (
+                                        <button
+                                            key={channel.id || index}
+                                            type="button"
+                                            title={channel.name || "未命名渠道"}
+                                            onClick={() => setActiveChannelIndex(index)}
+                                            className={`flex w-full shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
+                                                selected
+                                                    ? "bg-stone-200/80 text-stone-950 dark:bg-white/[0.08] dark:text-white"
+                                                    : "text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-stone-400 dark:hover:bg-white/[0.04] dark:hover:text-white"
+                                            } ${!workflow && !channel.enabled ? "opacity-60" : ""}`}
+                                        >
+                                            <span className={`size-1.5 shrink-0 rounded-full ${ready ? "bg-emerald-500" : "bg-stone-400/70"}`} />
+                                            <span className="min-w-0 flex-1 truncate font-medium">{channel.name || "未命名渠道"}</span>
+                                            <span className="shrink-0 text-xs text-stone-500 dark:text-stone-400">{countLabel}</span>
+                                        </button>
+                                    );
+                                })}
+                                {!channels.length ? <div className="px-2 py-1 text-xs text-stone-400 dark:text-stone-500">暂无渠道</div> : null}
+                            </div>
+                        </aside>
+                    ) : null}
+
+                    <div className="thin-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto p-5 md:p-6">
+                        <Form form={form} layout="vertical" initialValues={emptySettings} requiredMark={false} className={activeSection === "json" ? "hidden" : undefined}>
+                            <div className={activeSection === "channels" ? "space-y-5" : "hidden"}>
+                                {activeChannel ? (
+                                    <div className="flex flex-col gap-4 rounded-xl border border-stone-200 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-900/40">
+                                        <div className={`grid gap-3 ${isWorkflowProtocol(activeChannel.protocol) ? "md:grid-cols-2" : "md:grid-cols-[minmax(0,1fr)_170px_minmax(0,1.4fr)]"}`}>
+                                            <Form.Item label="渠道名称" style={{ marginBottom: 0 }}>
+                                                <Input value={activeChannel.name} placeholder="例如：88API、Gemini" onChange={(event) => patchActiveChannel({ name: event.target.value })} />
+                                            </Form.Item>
+                                            <Form.Item label="协议类型" style={{ marginBottom: 0 }}>
+                                                <Select
+                                                    value={activeChannel.protocol}
+                                                    options={modelChannelProtocolOptions}
+                                                    onChange={(protocol: AdminModelChannel["protocol"]) => patchActiveChannel({ protocol, baseUrl: modelChannelDefaultBaseUrls[protocol] })}
+                                                />
+                                            </Form.Item>
+                                            {!isWorkflowProtocol(activeChannel.protocol) ? (
+                                                <Form.Item label="服务地址 (Base URL)" style={{ marginBottom: 0 }}>
+                                                    <Input value={activeChannel.baseUrl} placeholder="https://api.example.com" onChange={(event) => patchActiveChannel({ baseUrl: event.target.value })} />
                                                 </Form.Item>
-                                            </Col>
-                                            <Col xs={24} md={12}>
-                                                <Form.Item name={["public", "modelChannel", "systemPrompts", "video"]} label="视频系统提示词">
-                                                    <Input.TextArea rows={4} placeholder="会自动追加在视频提示词前" />
-                                                </Form.Item>
-                                            </Col>
-                                            <Col xs={24} md={12}>
-                                                <Form.Item name={["public", "modelChannel", "systemPrompts", "text"]} label="文本/问答系统提示词">
-                                                    <Input.TextArea rows={4} placeholder="用于画布问答、AI 文本等文本模型调用" />
-                                                </Form.Item>
-                                            </Col>
-                                            <Col xs={24} md={12}>
-                                                <Form.Item name={["public", "modelChannel", "systemPrompts", "workflow"]} label="工作流运行系统提示词">
-                                                    <Input.TextArea rows={4} placeholder="用于工作流运行时补充统一创作要求" />
-                                                </Form.Item>
-                                            </Col>
-                                            <Col xs={24}>
-                                                <Form.Item name={["public", "modelChannel", "systemPrompts", "workflowAgent"]} label="工作流创建 Agent 系统提示词">
-                                                    <Input.TextArea rows={6} placeholder="控制 AI 创建工作流的输出规范和默认参数" />
-                                                </Form.Item>
-                                            </Col>
-                                        </Row>
-                                        <Form.Item name={["public", "modelChannel", "systemPrompt"]} hidden>
-                                            <Input />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col span={24}>
-                                        <Form.Item name={["public", "modelChannel", "allowCustomChannel"]} label="是否允许用户自定义渠道" extra="开启后，前端可提供用户自定义 baseUrl 直连模式" valuePropName="checked">
-                                            <Switch />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col span={24}>
-                                        <Form.Item name={["public", "modelChannel", "allowUserRemoteChannel"]} label="是否允许普通用户使用云端渠道" extra="关闭后，普通用户只能使用本地直连；管理员仍可使用云端渠道" valuePropName="checked">
-                                            <Switch />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col span={24}>
-                                        <Form.Item name={["public", "auth", "allowRegister"]} label="是否允许用户注册" extra="关闭后隐藏注册入口，注册接口也会拒绝新用户创建" valuePropName="checked">
-                                            <Switch />
-                                        </Form.Item>
-                                    </Col>
-                                    <Col span={24}>
-                                        <Typography.Title level={5}>模型／工作流算力点</Typography.Title>
-                                        <Table
-                                            rowKey="key"
-                                            pagination={false}
-                                            size="small"
-                                            dataSource={[
-                                                ...orderedPublicModels.map((model) => {
-                                                    const video = publicVideoModels.has(model);
-                                                    return {
-                                                        key: model,
-                                                        model,
-                                                        label: publicModelLabel(model),
-                                                        credits: modelCostCredits(modelCosts, model),
-                                                        kind: "model",
-                                                        children: video ? [
-                                                            ...modelCosts.filter((cost) => cost.model === model && cost.resolution).map((cost, index) => ({ key: `${model}:${cost.resolution}:${index}`, model, label: "", resolution: cost.resolution || "", credits: cost.credits, kind: "resolution" })),
-                                                            { key: `${model}:add`, model, label: "", resolution: "", credits: 0, kind: "add" },
-                                                        ] : undefined,
-                                                    };
-                                                }),
-                                                ...channels.flatMap((channel) => isWorkflowProtocol(channel.protocol) ? (channel.workflows || []).filter((entry) => entry.enabled && publicWorkflows.includes(`workflow:system:${channel.id}:${entry.kind}:${entry.workflowId}`)).map((entry) => {
-                                                    const model = `workflow:system:${channel.id}:${entry.kind}:${entry.workflowId}`;
-                                                    return { key: model, model, label: `${channel.name} · ${entry.title || entry.workflowId}（工作流）`, credits: modelCostCredits(modelCosts, model), kind: "workflow" };
-                                                }) : []),
-                                            ]}
-                                            columns={[
-                                                {
-                                                    title: "模型 / 工作流",
-                                                    dataIndex: "model",
-                                                    render: (_, item) => item.kind === "resolution" ? (
-                                                        <div className="flex items-center gap-2">
-                                                            <span>└─</span>
-                                                            <Select
-                                                                className="!w-32"
-                                                                placeholder="选择分辨率"
-                                                                value={item.resolution || undefined}
-                                                                options={videoResolutionOptions.map((option) => ({ ...option, disabled: option.value !== item.resolution && modelCosts.some((cost) => cost.model === item.model && cost.resolution === option.value) }))}
-                                                                onChange={(resolution) => setModelCost(form, setModelCosts, item.model, item.credits, resolution, item.resolution)}
-                                                            />
-                                                            <Button danger type="text" icon={<DeleteOutlined />} onClick={() => removeModelCost(form, setModelCosts, item.model, item.resolution)} />
-                                                        </div>
-                                                    ) : item.kind === "add" ? (
-                                                        <div className="flex items-center gap-2">
-                                                            <span>└─</span>
-                                                            <Button type="link" className="!px-0" icon={<PlusOutlined />} disabled={videoResolutionOptions.every((option) => modelCosts.some((cost) => cost.model === item.model && cost.resolution === option.value))} onClick={() => addModelResolutionCost(form, setModelCosts, item.model)}>
-                                                                添加分辨率
+                                            ) : null}
+                                        </div>
+
+                                        {isWorkflowProtocol(activeChannel.protocol) ? (
+                                            <>
+                                                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-stone-300 px-4 py-3 dark:border-stone-700">
+                                                    <div className="text-xs text-stone-500 dark:text-stone-400">
+                                                        已启用 {(activeChannel.workflows || []).filter((entry) => entry.enabled).length} / {(activeChannel.workflows || []).length} 条工作流，连接信息与工作流节点在配置面板中管理。
+                                                    </div>
+                                                    <div className="flex items-center gap-2">
+                                                        <Button type="primary" size="small" onClick={() => setIsWorkflowModalOpen(true)}>
+                                                            配置工作流
+                                                        </Button>
+                                                        <Popconfirm title="确认删除该渠道？" onConfirm={removeActiveChannel}>
+                                                            <Button size="small" danger icon={<Trash2 className="size-3.5" />}>
+                                                                删除
                                                             </Button>
+                                                        </Popconfirm>
+                                                    </div>
+                                                </div>
+                                                <Form.Item label="备注" style={{ marginBottom: 0 }}>
+                                                    <Input value={activeChannel.remark} placeholder="可选备注" onChange={(event) => patchActiveChannel({ remark: event.target.value })} />
+                                                </Form.Item>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Form.Item label="API Key" style={{ marginBottom: 0 }}>
+                                                    <div className="flex flex-wrap items-center gap-2 xl:flex-nowrap">
+                                                        <Input.Password
+                                                            className="min-w-0 flex-1"
+                                                            value={activeChannel.apiKey}
+                                                            placeholder={activeMatchedSaved ? "留空则沿用已保存的 API Key" : "填写该渠道的 API Key"}
+                                                            onChange={(event) => patchActiveChannel({ apiKey: event.target.value })}
+                                                        />
+                                                        <Button type="primary" icon={<RefreshCw className="size-3.5" />} onClick={() => setIsModelSelectorOpen(true)}>
+                                                            拉取与选择模型
+                                                        </Button>
+                                                        <Button onClick={() => openTestDialog(activeChannelIndex)}>测试</Button>
+                                                        {activeChannel.protocol === "tokendance" ? (
+                                                            <Button onClick={loginTokenDance}>TokenDance 登录</Button>
+                                                        ) : activeApiKeyUrl ? (
+                                                            <Button icon={<ExternalLink className="size-3.5" />} href={activeApiKeyUrl} target="_blank">
+                                                                获取 Key
+                                                            </Button>
+                                                        ) : null}
+                                                        <Popconfirm title="确认删除该渠道？" onConfirm={removeActiveChannel}>
+                                                            <Button danger icon={<Trash2 className="size-3.5" />} />
+                                                        </Popconfirm>
+                                                    </div>
+                                                </Form.Item>
+                                                <div className="grid gap-3 md:grid-cols-[110px_130px_76px_minmax(0,1fr)]">
+                                                    <Form.Item label="权重" style={{ marginBottom: 0 }}>
+                                                        <InputNumber min={1} step={1} className="!w-full" value={activeChannel.weight} onChange={(value) => patchActiveChannel({ weight: Math.max(1, Number(value) || 1) })} />
+                                                    </Form.Item>
+                                                    <Form.Item label="超时 (秒)" style={{ marginBottom: 0 }}>
+                                                        <InputNumber min={1} step={30} className="!w-full" value={activeChannel.timeout} onChange={(value) => patchActiveChannel({ timeout: Math.max(1, Number(value) || 600) })} />
+                                                    </Form.Item>
+                                                    <Form.Item label="启用" style={{ marginBottom: 0 }}>
+                                                        <div className="flex h-8 items-center">
+                                                            <Switch checked={activeChannel.enabled} onChange={(checked) => patchActiveChannel({ enabled: checked })} />
                                                         </div>
-                                                    ) : (
-                                                        <span title={item.label}>{item.label}</span>
-                                                    ),
-                                                },
-                                                {
-                                                    title: (
-                                                        <span className="grid leading-tight">
-                                                            <span>计费单价</span>
-                                                            <span className="text-xs font-normal text-[var(--ant-color-text-secondary)]">视频模型按秒，工作流按次</span>
-                                                        </span>
-                                                    ),
-                                                    dataIndex: "credits",
-                                                    width: 220,
-                                                    render: (_, item) => (
-                                                        item.kind === "add" ? null : (
-                                                            <Space.Compact className="!w-full">
-                                                                <InputNumber min={0} step={0.01} precision={2} className="!w-full" value={item.credits} onChange={(value) => setModelCost(form, setModelCosts, item.model, Number(value) || 0, item.resolution || "", item.resolution || "")} />
-                                                                <span className="flex h-8 items-center rounded-r-md border border-l-0 border-stone-200 bg-stone-50 px-3 text-sm text-stone-500 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300">
-                                                                    点
+                                                    </Form.Item>
+                                                    <Form.Item label="备注" style={{ marginBottom: 0 }}>
+                                                        <Input value={activeChannel.remark} placeholder="可选备注" onChange={(event) => patchActiveChannel({ remark: event.target.value })} />
+                                                    </Form.Item>
+                                                </div>
+                                                <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-3 text-xs text-stone-500 dark:border-stone-800 dark:text-stone-400">
+                                                    <span>已保存 {activeChannel.models.length} 个模型</span>
+                                                    {activeChannel.models.length ? (
+                                                        <>
+                                                            <span className="mx-1 opacity-40">·</span>
+                                                            {activeChannel.models.slice(0, 6).map((model) => (
+                                                                <span key={model} className="rounded bg-stone-200/70 px-1.5 py-0.5 text-[11px] text-stone-700 dark:bg-stone-800 dark:text-stone-300" title={model}>
+                                                                    {modelLabel(model, activeChannel)}
                                                                 </span>
-                                                            </Space.Compact>
-                                                        )
-                                                    ),
-                                                },
-                                            ]}
-                                            expandable={{
-                                                showExpandColumn: false,
-                                                expandedRowKeys: publicModels.filter((model) => publicVideoModels.has(model)),
-                                                indentSize: 16,
-                                            }}
-                                        />
-                                    </Col>
-                                </Row>
-                            </Form>
-                        ) : (
-                            <div style={{ overflow: "hidden", border: "1px solid var(--ant-color-border)", borderRadius: 6 }}>
-                                <CodeMirror
-                                    value={activeJsonText}
-                                    height="520px"
-                                    extensions={[json(), jsonEditorTheme]}
-                                    basicSetup={{ foldGutter: true, lineNumbers: true, highlightActiveLine: true, highlightActiveLineGutter: true }}
-                                    theme="none"
-                                    onChange={(value) => setJsonText((current) => ({ ...current, public: value }))}
-                                    style={{ fontSize: 13 }}
+                                                            ))}
+                                                            {activeChannel.models.length > 6 ? <span className="text-[11px]">+{activeChannel.models.length - 6}</span> : null}
+                                                        </>
+                                                    ) : (
+                                                        <span className="opacity-75">· 填写 API Key 后点击「拉取与选择模型」即可勾选、分类和配置参数转译</span>
+                                                    )}
+                                                </div>
+                                            </>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-stone-300 px-6 py-8 text-center dark:border-stone-700">
+                                        <div className="text-sm text-stone-500 dark:text-stone-400">暂无渠道配置，点击左侧「+」新增渠道或直接选择下方预设渠道创建</div>
+                                    </div>
+                                )}
+
+                                <ChannelPresetPicker
+                                    protocol={activeChannel?.protocol}
+                                    baseUrl={activeChannel?.baseUrl}
+                                    onSelect={(preset) => activeChannel
+                                        ? patchActiveChannel({ name: preset.name, protocol: preset.protocol, baseUrl: preset.baseUrl })
+                                        : addChannel({ name: preset.name, protocol: preset.protocol, baseUrl: preset.baseUrl })}
                                 />
                             </div>
-                        )
-                    ) : activeMode === "visual" ? (
-                        <Form form={form} layout="vertical" initialValues={emptySettings} requiredMark={false}>
-                            <Flex vertical gap={12}>
-                                <Card
-                                    size="small"
-                                    title={
-                                        <Space>
-                                            <img src="/icons/linuxdo.svg" alt="" width={18} height={18} />
-                                            Linux.do 登录
-                                        </Space>
-                                    }
-                                >
-                                    <Flex vertical gap={14}>
-                                        <Typography.Text type="secondary">
-                                            本项目接口回调地址是 /api/auth/linux-do/callback，请在 Linux.do 应用后台自行拼接站点前缀。
-                                            <Typography.Link href="https://connect.linux.do" target="_blank" rel="noreferrer">
-                                                点击此处管理你的 LinuxDO OAuth App
-                                            </Typography.Link>
-                                        </Typography.Text>
-                                        <Row gutter={16}>
-                                            <Col xs={24} md={6}>
-                                                <Form.Item name={["public", "auth", "linuxDo", "enabled"]} label="开启 Linux.do 登录" valuePropName="checked">
-                                                    <Switch />
-                                                </Form.Item>
-                                            </Col>
-                                            <Col xs={24} md={9}>
-                                                <Form.Item name={["private", "auth", "linuxDo", "clientId"]} label="Linux.do Client ID">
-                                                    <Input placeholder="输入 Linux.do OAuth App 的 ID" />
-                                                </Form.Item>
-                                            </Col>
-                                            <Col xs={24} md={9}>
-                                                <Form.Item name={["private", "auth", "linuxDo", "clientSecret"]} label="Linux.do Client Secret">
-                                                    <Input.Password placeholder="留空则沿用已保存的密钥" />
-                                                </Form.Item>
-                                            </Col>
-                                        </Row>
-                                    </Flex>
-                                </Card>
-                                <Card size="small" title="提示词定时同步">
-                                    <Row gutter={16} align="middle">
-                                        <Col xs={24} md={8}>
-                                            <Form.Item name={["private", "promptSync", "enabled"]} label="开启定时同步" valuePropName="checked">
-                                                <Switch />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={16}>
-                                            <Form.Item name={["private", "promptSync", "cron"]} label="Cron 表达式" extra="默认每天 0 点同步内置 GitHub 远程提示词源">
-                                                <Input placeholder="0 0 * * *" />
-                                            </Form.Item>
-                                        </Col>
-                                    </Row>
-                                </Card>
-                                <Card size="small" title="AI 调用日志">
-                                    <Row gutter={16}>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item name={["private", "aiLog", "localDirectReportEnabled"]} label="本地直连日志上报" valuePropName="checked" extra="关闭后本地直连不上报；云端渠道仍默认记录。">
-                                                <Switch />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item name={["private", "aiLog", "cleanup", "enabled"]} label="开启自动清理" valuePropName="checked" extra="日志按天写入本地文件，不保存到 SQLite。">
-                                                <Switch />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item name={["private", "aiLog", "cleanup", "retentionDays"]} label="保留天数" extra="默认保留 14 天，超过后定时删除对应日期日志文件。">
-                                                <InputNumber min={1} precision={0} className="!w-full" />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item name={["private", "aiLog", "cleanup", "cron"]} label="清理 Cron">
-                                                <Input placeholder="0 3 * * *" />
-                                            </Form.Item>
-                                        </Col>
-                                    </Row>
-                                </Card>
-                                <Card size="small" title="数据存储">
-                                    <Row gutter={16}>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item label="存储模式" extra="根据对象存储配置和启用状态自动识别。">
-                                                <Input disabled value="自动识别 (动态切换)" />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item name={["private", "storage", "allowUserProvider"]} label="允许用户配置 S3/WebDAV" valuePropName="checked">
-                                                <Switch />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item name={["private", "storage", "allowUserGlobalProvider"]} label="允许用户使用全局配置渠道" valuePropName="checked">
-                                                <Switch />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={6}>
-                                            <Form.Item name={["private", "storage", "autoSyncAllAssets"]} label="全部素材云端同步" extra="上传、导入及生成的图片、视频、音频自动同步到可用云存储；关闭保持原有行为" valuePropName="checked">
-                                                <Switch />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={8}>
-                                            <Form.Item name={["private", "storage", "capacityCheck", "enabled"]} label="定时统计容量" valuePropName="checked">
-                                                <Switch />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={8}>
-                                            <Form.Item name={["private", "storage", "capacityCheck", "cron"]} label="容量统计 Cron">
-                                                <Input placeholder="0 */6 * * *" />
-                                            </Form.Item>
-                                        </Col>
-                                        <Col xs={24} md={8}>
-                                            <Form.Item name={["private", "storage", "capacityLimitBytes"]} label="容量上限(字节)" extra="默认 9GB，达到上限后会自动禁用该配置。">
-                                                <InputNumber min={1} className="!w-full" />
-                                            </Form.Item>
-                                        </Col>
-                                    </Row>
-                                    <Form.List name={["private", "storage", "providers"]}>
-                                        {(fields, { add, remove }) => (
-                                            <Flex vertical gap={12}>
-                                                <Button icon={<PlusOutlined />} onClick={() => add(newAdminStorageProvider("s3", storageProviders))}>
-                                                    新增 S3/R2 配置
-                                                </Button>
-                                                <Button icon={<PlusOutlined />} onClick={() => add(newAdminStorageProvider("webdav", storageProviders))}>
-                                                    新增 WebDAV 配置
-                                                </Button>
-                                                {fields.map((field) => {
-                                                    const provider = storageProviders[field.name] || emptyS3StorageProvider;
-                                                    const isWebDAV = provider.type === "webdav";
-                                                    const weightField = (
-                                                        <Col xs={24} md={3}>
-                                                            <Form.Item name={[field.name, "weight"]} label="权重">
-                                                                <InputNumber min={1} className="!w-full" />
-                                                            </Form.Item>
-                                                        </Col>
-                                                    );
-                                                    return (
-                                                        <Card
-                                                            key={field.key}
-                                                            size="small"
-                                                            title={isWebDAV ? "WebDAV" : "S3/R2"}
-                                                            extra={
-                                                                <Flex gap={8}>
-                                                                    <Button size="small" loading={measuringProviderIndex === field.name} onClick={() => void measureStorageProviderAt(field.name)}>
-                                                                        统计容量
-                                                                    </Button>
-                                                                    <Button danger size="small" icon={<DeleteOutlined />} onClick={() => remove(field.name)} />
-                                                                </Flex>
-                                                            }
-                                                        >
-                                                            <Form.Item name={[field.name, "type"]} hidden>
-                                                                <Input />
-                                                            </Form.Item>
-                                                            <Row gutter={12}>
-                                                                <Col xs={24} md={6}>
-                                                                    <Form.Item name={[field.name, "name"]} label="名称">
-                                                                        <Input placeholder={isWebDAV ? "WebDAV" : "Cloudflare R2"} />
+
+                            <div className={activeSection === "models" ? "space-y-5" : "hidden"}>
+                                <div>
+                                    <h3 className="m-0 text-base font-semibold">模型与算力</h3>
+                                    <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">公开配置，决定对前端开放的模型、工作流、默认模型及算力点计费。</p>
+                                </div>
+                                <Form.Item name={["public", "modelChannel", "availableModels"]} label="系统可用模型（请先在模型渠道中配置）" extra="可选项来自已启用渠道中选择的模型，最终开放哪些模型由这里勾选决定">
+                                    <Select mode="multiple" showSearch={{ optionFilterProp: ["label", "value"] }} placeholder="请选择系统可用模型" options={channelModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
+                                </Form.Item>
+                                <Form.Item name={["public", "modelChannel", "availableWorkflows"]} label="系统可用工作流" extra="先在工作流渠道启用工作流，再在这里勾选对用户开放的工作流">
+                                    <Select mode="multiple" showSearch={{ optionFilterProp: ["label", "value"] }} placeholder="请选择系统可用工作流" options={channelWorkflows} />
+                                </Form.Item>
+                                <div className="grid gap-4 md:grid-cols-2">
+                                    <Form.Item name={["public", "modelChannel", "defaultModel"]} label="默认模型" style={{ marginBottom: 0 }}>
+                                        <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "modelChannel", "defaultImageModel"]} label="默认图片模型" style={{ marginBottom: 0 }}>
+                                        <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "modelChannel", "defaultVideoModel"]} label="默认视频模型" style={{ marginBottom: 0 }}>
+                                        <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "modelChannel", "defaultTextModel"]} label="默认文本模型" style={{ marginBottom: 0 }}>
+                                        <Select showSearch={{ optionFilterProp: ["label", "value"] }} allowClear options={publicModels.map((item) => ({ label: publicModelLabel(item), value: item }))} />
+                                    </Form.Item>
+                                </div>
+                                <div className="space-y-3 border-t border-stone-200 pt-5 dark:border-stone-800">
+                                    <div className="text-sm font-medium">模型／工作流算力点</div>
+                                    <Table
+                                        rowKey="key"
+                                        pagination={false}
+                                        size="small"
+                                        dataSource={[
+                                            ...orderedPublicModels.map((model) => {
+                                                const video = publicVideoModels.has(model);
+                                                return {
+                                                    key: model,
+                                                    model,
+                                                    label: publicModelLabel(model),
+                                                    credits: modelCostCredits(modelCosts, model),
+                                                    kind: "model",
+                                                    children: video ? [
+                                                        ...modelCosts.filter((cost) => cost.model === model && cost.resolution).map((cost, index) => ({ key: `${model}:${cost.resolution}:${index}`, model, label: "", resolution: cost.resolution || "", credits: cost.credits, kind: "resolution" })),
+                                                        { key: `${model}:add`, model, label: "", resolution: "", credits: 0, kind: "add" },
+                                                    ] : undefined,
+                                                };
+                                            }),
+                                            ...channels.flatMap((channel) => isWorkflowProtocol(channel.protocol) ? (channel.workflows || []).filter((entry) => entry.enabled && publicWorkflows.includes(`workflow:system:${channel.id}:${entry.kind}:${entry.workflowId}`)).map((entry) => {
+                                                const model = `workflow:system:${channel.id}:${entry.kind}:${entry.workflowId}`;
+                                                return { key: model, model, label: `${channel.name} · ${entry.title || entry.workflowId}（工作流）`, credits: modelCostCredits(modelCosts, model), kind: "workflow" };
+                                            }) : []),
+                                        ]}
+                                        columns={[
+                                            {
+                                                title: "模型 / 工作流",
+                                                dataIndex: "model",
+                                                render: (_, item) => item.kind === "resolution" ? (
+                                                    <div className="flex items-center gap-2">
+                                                        <span>└─</span>
+                                                        <Select
+                                                            className="!w-32"
+                                                            placeholder="选择分辨率"
+                                                            value={item.resolution || undefined}
+                                                            options={videoResolutionOptions.map((option) => ({ ...option, disabled: option.value !== item.resolution && modelCosts.some((cost) => cost.model === item.model && cost.resolution === option.value) }))}
+                                                            onChange={(resolution) => setModelCost(form, setModelCosts, item.model, item.credits, resolution, item.resolution)}
+                                                        />
+                                                        <Button danger type="text" icon={<DeleteOutlined />} onClick={() => removeModelCost(form, setModelCosts, item.model, item.resolution)} />
+                                                    </div>
+                                                ) : item.kind === "add" ? (
+                                                    <div className="flex items-center gap-2">
+                                                        <span>└─</span>
+                                                        <Button type="link" className="!px-0" icon={<PlusOutlined />} disabled={videoResolutionOptions.every((option) => modelCosts.some((cost) => cost.model === item.model && cost.resolution === option.value))} onClick={() => addModelResolutionCost(form, setModelCosts, item.model)}>
+                                                            添加分辨率
+                                                        </Button>
+                                                    </div>
+                                                ) : (
+                                                    <span title={item.label}>{item.label}</span>
+                                                ),
+                                            },
+                                            {
+                                                title: (
+                                                    <span className="grid leading-tight">
+                                                        <span>计费单价</span>
+                                                        <span className="text-xs font-normal text-[var(--ant-color-text-secondary)]">视频模型按秒，工作流按次</span>
+                                                    </span>
+                                                ),
+                                                dataIndex: "credits",
+                                                width: 220,
+                                                render: (_, item) => (
+                                                    item.kind === "add" ? null : (
+                                                        <Space.Compact className="!w-full">
+                                                            <InputNumber min={0} step={0.01} precision={2} className="!w-full" value={item.credits} onChange={(value) => setModelCost(form, setModelCosts, item.model, Number(value) || 0, item.resolution || "", item.resolution || "")} />
+                                                            <span className="flex h-8 items-center rounded-r-md border border-l-0 border-stone-200 bg-stone-50 px-3 text-sm text-stone-500 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300">
+                                                                点
+                                                            </span>
+                                                        </Space.Compact>
+                                                    )
+                                                ),
+                                            },
+                                        ]}
+                                        expandable={{
+                                            showExpandColumn: false,
+                                            expandedRowKeys: publicModels.filter((model) => publicVideoModels.has(model)),
+                                            indentSize: 16,
+                                        }}
+                                    />
+                                </div>
+                            </div>
+
+                            <div className={activeSection === "prompts" ? "space-y-5" : "hidden"}>
+                                <div>
+                                    <h3 className="m-0 text-base font-semibold">内置 / 系统提示词</h3>
+                                    <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">公开配置，会自动附加到对应类型的模型请求前，不在用户输入中展示。</p>
+                                </div>
+                                <div className="grid gap-4 md:grid-cols-2">
+                                    <Form.Item name={["public", "modelChannel", "systemPrompts", "image"]} label="生图系统提示词" style={{ marginBottom: 0 }}>
+                                        <Input.TextArea rows={4} placeholder="会自动追加在生图提示词前，不在输入框中展示" />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "modelChannel", "systemPrompts", "video"]} label="视频系统提示词" style={{ marginBottom: 0 }}>
+                                        <Input.TextArea rows={4} placeholder="会自动追加在视频提示词前" />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "modelChannel", "systemPrompts", "text"]} label="文本/问答系统提示词" style={{ marginBottom: 0 }}>
+                                        <Input.TextArea rows={4} placeholder="用于画布问答、AI 文本等文本模型调用" />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "modelChannel", "systemPrompts", "workflow"]} label="工作流运行系统提示词" style={{ marginBottom: 0 }}>
+                                        <Input.TextArea rows={4} placeholder="用于工作流运行时补充统一创作要求" />
+                                    </Form.Item>
+                                </div>
+                                <Form.Item name={["public", "modelChannel", "systemPrompts", "workflowAgent"]} label="工作流创建 Agent 系统提示词" style={{ marginBottom: 0 }}>
+                                    <Input.TextArea rows={6} placeholder="控制 AI 创建工作流的输出规范和默认参数" />
+                                </Form.Item>
+                                <Form.Item name={["public", "modelChannel", "systemPrompt"]} hidden>
+                                    <Input />
+                                </Form.Item>
+                            </div>
+
+                            <div className={activeSection === "auth" ? "space-y-5" : "hidden"}>
+                                <div>
+                                    <h3 className="m-0 text-base font-semibold">权限与登录</h3>
+                                    <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">控制前端渠道使用权限、新用户注册及 Linux.do OAuth 登录（Client ID / Secret 仅存后台）。</p>
+                                </div>
+                                <div className="grid gap-3 md:grid-cols-2">
+                                    <Form.Item name={["public", "modelChannel", "allowCustomChannel"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                        <SettingSwitchCard title="允许用户自定义渠道（云端/本地切换）" description="关闭后，有云端权限的用户将强制使用云端渠道。" />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "modelChannel", "allowUserRemoteChannel"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                        <SettingSwitchCard title="允许普通用户使用云端渠道" description="关闭后，普通用户只能使用本地直连；管理员仍可使用云端渠道。" />
+                                    </Form.Item>
+                                    <Form.Item name={["public", "auth", "allowRegister"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                        <SettingSwitchCard title="允许用户注册" description="关闭后隐藏注册入口，注册接口也会拒绝新用户创建。" />
+                                    </Form.Item>
+                                </div>
+                                <div className="space-y-4 rounded-xl border border-stone-200 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-900/40">
+                                    <div className="flex flex-wrap items-start justify-between gap-3">
+                                        <div>
+                                            <div className="flex items-center gap-2 text-sm font-medium">
+                                                <img src="/icons/linuxdo.svg" alt="" width={18} height={18} />
+                                                <span>Linux.do 登录</span>
+                                            </div>
+                                            <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">
+                                                回调地址为 /api/auth/linux-do/callback，请在 Linux.do 应用后台拼接站点前缀。{" "}
+                                                <Typography.Link href="https://connect.linux.do" target="_blank" rel="noreferrer">
+                                                    管理 LinuxDO OAuth App
+                                                </Typography.Link>
+                                            </p>
+                                        </div>
+                                        <Form.Item name={["public", "auth", "linuxDo", "enabled"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                            <Switch />
+                                        </Form.Item>
+                                    </div>
+                                    <div className="grid gap-4 md:grid-cols-2">
+                                        <Form.Item name={["private", "auth", "linuxDo", "clientId"]} label="Linux.do Client ID" style={{ marginBottom: 0 }}>
+                                            <Input placeholder="输入 Linux.do OAuth App 的 ID" />
+                                        </Form.Item>
+                                        <Form.Item name={["private", "auth", "linuxDo", "clientSecret"]} label="Linux.do Client Secret" style={{ marginBottom: 0 }}>
+                                            <Input.Password placeholder="留空则沿用已保存的密钥" />
+                                        </Form.Item>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className={activeSection === "storage" ? "space-y-5" : "hidden"}>
+                                <div>
+                                    <h3 className="m-0 text-base font-semibold">数据存储</h3>
+                                    <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">私有配置，根据对象存储配置和启用状态自动识别并切换存储模式。</p>
+                                </div>
+                                <div className="grid gap-3 md:grid-cols-2">
+                                    <Form.Item name={["private", "storage", "allowUserProvider"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                        <SettingSwitchCard title="允许用户配置 S3/WebDAV" description="开启后，用户在前端「模型与设置」中可配置个人对象存储。" />
+                                    </Form.Item>
+                                    <Form.Item name={["private", "storage", "allowUserGlobalProvider"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                        <SettingSwitchCard title="允许用户使用全局配置渠道" description="允许登录用户使用后台配置的全局对象存储渠道。" />
+                                    </Form.Item>
+                                    <Form.Item name={["private", "storage", "autoSyncAllAssets"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                        <SettingSwitchCard title="全部素材云端同步" description="上传、导入及生成的图片、视频、音频自动同步到可用云存储。" />
+                                    </Form.Item>
+                                    <Form.Item name={["private", "storage", "capacityCheck", "enabled"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                        <SettingSwitchCard title="定时统计容量" description="按 Cron 定时统计存储桶已用空间，达到上限自动禁用。" />
+                                    </Form.Item>
+                                </div>
+                                <div className="grid gap-4 md:grid-cols-3">
+                                    <Form.Item label="存储模式" style={{ marginBottom: 0 }}>
+                                        <Input disabled value="自动识别 (动态切换)" />
+                                    </Form.Item>
+                                    <Form.Item name={["private", "storage", "capacityCheck", "cron"]} label="容量统计 Cron" style={{ marginBottom: 0 }}>
+                                        <Input placeholder="0 */6 * * *" />
+                                    </Form.Item>
+                                    <Form.Item name={["private", "storage", "capacityLimitBytes"]} label="容量上限 (字节)" extra="默认 9GB，达到上限后自动禁用该配置" style={{ marginBottom: 0 }}>
+                                        <InputNumber min={1} className="!w-full" />
+                                    </Form.Item>
+                                </div>
+                                <Form.List name={["private", "storage", "providers"]}>
+                                    {(fields, { add, remove }) => (
+                                        <div className="space-y-3 border-t border-stone-200 pt-5 dark:border-stone-800">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <div className="text-sm font-medium">存储渠道列表</div>
+                                                <Space>
+                                                    <Button size="small" icon={<PlusOutlined />} disabled={measuringProviderIndex !== null} onClick={() => add(newAdminStorageProvider("s3", storageProviders))}>
+                                                        新增 S3/R2
+                                                    </Button>
+                                                    <Button size="small" icon={<PlusOutlined />} disabled={measuringProviderIndex !== null} onClick={() => add(newAdminStorageProvider("webdav", storageProviders))}>
+                                                        新增 WebDAV
+                                                    </Button>
+                                                </Space>
+                                            </div>
+                                            {fields.map((field) => {
+                                                const provider = storageProviders[field.name] || emptyS3StorageProvider;
+                                                const isWebDAV = provider.type === "webdav";
+                                                const weightField = (
+                                                    <Col xs={24} md={3}>
+                                                        <Form.Item name={[field.name, "weight"]} label="权重">
+                                                            <InputNumber min={1} className="!w-full" />
+                                                        </Form.Item>
+                                                    </Col>
+                                                );
+                                                return (
+                                                    <div key={field.key} className="space-y-3 rounded-xl border border-stone-200 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-900/40">
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <Space size={8}>
+                                                                <Tag className="!m-0">{isWebDAV ? "WebDAV" : "S3 / R2"}</Tag>
+                                                                <span className="text-sm font-medium">{provider.name || (isWebDAV ? "未命名 WebDAV" : "未命名 S3/R2")}</span>
+                                                            </Space>
+                                                            <Space size={8}>
+                                                                <Button size="small" loading={measuringProviderIndex === field.name} disabled={measuringProviderIndex !== null && measuringProviderIndex !== field.name} onClick={() => void measureStorageProviderAt(field.name)}>
+                                                                    统计容量
+                                                                </Button>
+                                                                <Button danger size="small" icon={<DeleteOutlined />} disabled={measuringProviderIndex !== null} onClick={() => remove(field.name)} />
+                                                            </Space>
+                                                        </div>
+                                                        <Form.Item name={[field.name, "id"]} hidden>
+                                                            <Input />
+                                                        </Form.Item>
+                                                        <Form.Item name={[field.name, "type"]} hidden>
+                                                            <Input />
+                                                        </Form.Item>
+                                                        <Row gutter={12}>
+                                                            <Col xs={24} md={6}>
+                                                                <Form.Item name={[field.name, "name"]} label="名称">
+                                                                    <Input placeholder={isWebDAV ? "WebDAV" : "Cloudflare R2"} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={24} md={isWebDAV ? 8 : 6}>
+                                                                <Form.Item name={[field.name, "endpoint"]} label={isWebDAV ? "WebDAV 地址" : "Endpoint"}>
+                                                                    <Input placeholder={isWebDAV ? "https://dav.example.com/webdav" : "https://<account>.r2.cloudflarestorage.com"} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            {isWebDAV && (
+                                                                <Col xs={24} md={3}>
+                                                                    <Form.Item name={[field.name, "allowPrivateNetwork"]} label="允许内网" valuePropName="checked">
+                                                                        <Switch />
                                                                     </Form.Item>
                                                                 </Col>
-                                                                <Col xs={24} md={isWebDAV ? 8 : 6}>
-                                                                    <Form.Item name={[field.name, "endpoint"]} label={isWebDAV ? "WebDAV 地址" : "Endpoint"}>
-                                                                        <Input placeholder={isWebDAV ? "https://dav.example.com/webdav" : "https://<account>.r2.cloudflarestorage.com"} />
-                                                                    </Form.Item>
-                                                                </Col>
-                                                                {isWebDAV && (
+                                                            )}
+                                                            {!isWebDAV && (
+                                                                <>
                                                                     <Col xs={24} md={3}>
-                                                                        <Form.Item name={[field.name, "allowPrivateNetwork"]} label="允许内网" valuePropName="checked">
+                                                                        <Form.Item name={[field.name, "region"]} label="Region">
+                                                                            <Input placeholder="auto" />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={24} md={3}>
+                                                                        <Form.Item name={[field.name, "bucket"]} label="Bucket">
+                                                                            <Input />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={24} md={3}>
+                                                                        <Form.Item name={[field.name, "bucketInHost"]} label="路径 / 子域名" valuePropName="checked">
                                                                             <Switch />
                                                                         </Form.Item>
                                                                     </Col>
-                                                                )}
-                                                                {!isWebDAV && (
-                                                                    <>
-                                                                        <Col xs={24} md={3}>
-                                                                            <Form.Item name={[field.name, "region"]} label="Region">
-                                                                                <Input placeholder="auto" />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={24} md={3}>
-                                                                            <Form.Item name={[field.name, "bucket"]} label="Bucket">
-                                                                                <Input />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={24} md={3}>
-                                                                            <Form.Item name={[field.name, "bucketInHost"]} label="路径 / 子域名" valuePropName="checked">
-                                                                                <Switch />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                    </>
-                                                                )}
-                                                                <Col xs={24} md={isWebDAV ? 4 : 3}>
-                                                                    <Form.Item name={[field.name, "enabled"]} label="启用" valuePropName="checked">
-                                                                        <Switch
-                                                                            onChange={(checked) => {
-                                                                                if (!checked) return;
-                                                                                const providers = form.getFieldValue(["private", "storage", "providers"]) || [];
-                                                                                const type = form.getFieldValue(["private", "storage", "providers", field.name, "type"]);
-                                                                                providers.forEach((item: AdminStorageProvider, i: number) => {
-                                                                                    if (i !== field.name && item.type !== type) {
-                                                                                        form.setFieldValue(["private", "storage", "providers", i, "enabled"], false);
-                                                                                    }
-                                                                                });
-                                                                            }}
-                                                                        />
-                                                                    </Form.Item>
-                                                                </Col>
-                                                                {isWebDAV && weightField}
-                                                                {isWebDAV ? (
-                                                                    <>
-                                                                        <Col xs={24} md={6}>
-                                                                            <Form.Item name={[field.name, "pathPrefix"]} label="远程目录">
-                                                                                <Input placeholder="请输入远程目录" />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={24} md={6}>
-                                                                            <Form.Item name={[field.name, "username"]} label="用户名">
-                                                                                <Input />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={24} md={6}>
-                                                                            <Form.Item name={[field.name, "password"]} label="密码 / 应用密码">
-                                                                                <Input.Password placeholder="留空沿用已保存密码" />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={0} md={6} />
-                                                                    </>
-                                                                ) : (
-                                                                    <>
-                                                                        <Col xs={24} md={6}>
-                                                                            <Form.Item name={[field.name, "accessKeyId"]} label="Access Key ID">
-                                                                                <Input />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={24} md={6}>
-                                                                            <Form.Item name={[field.name, "secretAccessKey"]} label="Secret Access Key">
-                                                                                <Input.Password placeholder="留空沿用已保存密钥" />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={24} md={6}>
-                                                                            <Form.Item name={[field.name, "publicBaseUrl"]} label="公开访问域名">
-                                                                                <Input placeholder="可选，不填则走后端代理读取" />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        <Col xs={24} md={3}>
-                                                                            <Form.Item name={[field.name, "pathPrefix"]} label="路径前缀">
-                                                                                <Input placeholder="canvas" />
-                                                                            </Form.Item>
-                                                                        </Col>
-                                                                        {weightField}
-                                                                    </>
-                                                                )}
-                                                                <Col xs={24} md={4}>
-                                                                    <Form.Item label="已用容量">
-                                                                        <Typography.Text>{formatStorageBytes(form.getFieldValue(["private", "storage", "providers", field.name, "capacityBytes"]) || 0)}</Typography.Text>
-                                                                    </Form.Item>
-                                                                </Col>
-                                                                <Col xs={24} md={5}>
-                                                                    <Form.Item name={[field.name, "capacityCheckedAt"]} label="统计时间">
-                                                                        <Input disabled />
-                                                                    </Form.Item>
-                                                                </Col>
-                                                                <Col xs={24} md={3}>
-                                                                    <Form.Item name={[field.name, "capacityExceeded"]} label="超限" valuePropName="checked">
-                                                                        <Switch disabled />
-                                                                    </Form.Item>
-                                                                </Col>
-                                                            </Row>
-                                                        </Card>
-                                                    );
-                                                })}
-                                            </Flex>
-                                        )}
-                                    </Form.List>
-                                </Card>
-                                <Button type="primary" icon={<PlusOutlined />} onClick={() => openChannelDrawer(null)}>
-                                    新增渠道
-                                </Button>
-                                <Table
-                                    rowKey="_rowKey"
-                                    pagination={false}
-                                    dataSource={channelTableData}
-                                    columns={[
-                                        { title: "名称", dataIndex: "name", render: (value) => value || "未命名渠道" },
-                                        { title: "协议", dataIndex: "protocol", width: 96, render: (value) => <Tag>{value || "openai"}</Tag> },
-                                        { title: "状态", dataIndex: "enabled", width: 120, render: (value, item) => isWorkflowProtocol(item.protocol) ? <Tag>{`启用 ${(item.workflows || []).filter((entry) => entry.enabled).length} / ${(item.workflows || []).length} 条`}</Tag> : <Tag color={value ? "success" : "default"}>{value ? "已启用" : "已停用"}</Tag> },
-                                        {
-                                            title: "模型",
-                                            dataIndex: "models",
-                                            render: (value: string[], item) => (
-                                                <Typography.Text ellipsis style={{ maxWidth: 360 }}>
-                                                    {isWorkflowProtocol(item.protocol) ? (item.workflows || []).map((entry) => entry.title || entry.workflowId).join("、") || "未配置工作流" : modelSummary(value || [])}
-                                                </Typography.Text>
-                                            ),
-                                        },
-                                        { title: "权重", dataIndex: "weight", width: 88 },
-                                        { title: "超时", dataIndex: "timeout", width: 96, render: (value) => `${value || 600}s` },
-                                        {
-                                            title: "操作",
-                                            key: "actions",
-                                            width: 220,
-                                            render: (_, item) => (
-                                                <Space size={4}>
-                                                    {!isWorkflowProtocol(item.protocol) ? <Button size="small" onClick={() => openTestDialog(item._index)}>测试</Button> : null}
-                                                    <Button size="small" onClick={() => openChannelDrawer(item._index)}>
-                                                        编辑
-                                                    </Button>
-                                                    <Button
-                                                        danger
-                                                        size="small"
-                                                        icon={<DeleteOutlined />}
-                                                        onClick={() => {
-                                                            const nextChannels = [...channels];
-                                                            nextChannels.splice(item._index, 1);
-                                                            void persistChannels(nextChannels);
-                                                        }}
-                                                    />
-                                                </Space>
-                                            ),
-                                        },
-                                    ]}
-                                />
-                            </Flex>
-                        </Form>
-                    ) : (
-                        <div style={{ overflow: "hidden", border: "1px solid var(--ant-color-border)", borderRadius: 6 }}>
-                            <CodeMirror
-                                value={activeJsonText}
-                                height="520px"
-                                extensions={[json(), jsonEditorTheme]}
-                                basicSetup={{ foldGutter: true, lineNumbers: true, highlightActiveLine: true, highlightActiveLineGutter: true }}
-                                theme="none"
-                                onChange={(value) => setJsonText((current) => ({ ...current, private: value }))}
-                                style={{ fontSize: 13 }}
-                            />
-                        </div>
-                    )}
-                </Card>
-                <Drawer
-                    title={editingChannelIndex === null ? "新增渠道" : "编辑渠道"}
-                    open={isChannelDrawerOpen}
-                    size={isWorkflowProtocol(channelProtocol) ? "75vw" : 560}
-                    onClose={closeChannelDrawer}
-                    extra={
-                        <Space>
-                            <Button onClick={closeChannelDrawer}>取消</Button>
-                            <Button type="primary" disabled={isLoading} onClick={() => void saveChannel()}>
-                                保存
-                            </Button>
-                        </Space>
-                    }
-                    destroyOnHidden
-                >
-                    <Form form={channelForm} layout="vertical" requiredMark={false} initialValues={emptyChannel}>
-                        <Row gutter={16}>
-                            <Col span={12}>
-                                <Form.Item name="name" label="渠道名称" rules={[{ required: true, message: "请输入渠道名称" }]}>
-                                    <Input />
-                                </Form.Item>
-                            </Col>
-                            <Col span={12}>
-                                <Form.Item name="protocol" label="协议">
-                                    <Select
-                                        options={modelChannelProtocolOptions}
-                                        onChange={(protocol: AdminModelChannel["protocol"]) => {
-                                            channelForm.setFieldValue("baseUrl", modelChannelDefaultBaseUrls[protocol]);
-                                            setWorkflowChannelDraft((current) => ({ ...current, protocol, baseUrl: modelChannelDefaultBaseUrls[protocol] }));
-                                        }}
-                                    />
-                                </Form.Item>
-                            </Col>
-                            {!isWorkflowProtocol(channelProtocol) ? <>
-                            <Col span={12}>
-                                <Form.Item name="weight" label="权重">
-                                    <InputNumber min={1} step={1} className="!w-full" />
-                                </Form.Item>
-                            </Col>
-                            <Col span={12}>
-                                <Form.Item name="timeout" label="请求超时（秒）" extra="用于后台代理请求、模型列表读取和渠道测试">
-                                    <InputNumber min={1} step={30} className="!w-full" />
-                                </Form.Item>
-                            </Col>
-                            <Col span={12}>
-                                <Form.Item name="enabled" label="启用" valuePropName="checked">
-                                    <Switch />
-                                </Form.Item>
-                            </Col>
-                            <Col span={24}>
-                                <Form.Item
-                                    name="baseUrl"
-                                    label={
-                                        <span className="relative inline-flex items-center">
-                                            接口地址
-                                            {channelProtocol === "tokendance" || channelApiKeyUrl ? (
-                                                <span className="absolute left-full top-1/2 ml-2 -translate-y-1/2 whitespace-nowrap">
-                                                    <Button
-                                                        type="primary"
-                                                        size="small"
-                                                        href={channelProtocol === "tokendance" ? undefined : channelApiKeyUrl}
-                                                        target={channelProtocol === "tokendance" ? undefined : "_blank"}
-                                                        onClick={channelProtocol === "tokendance" ? () => void loginTokenDance() : undefined}
-                                                    >
-                                                        {channelProtocol === "tokendance" ? "登录" : "获取 API Key"}
-                                                    </Button>
-                                                </span>
-                                            ) : null}
-                                        </span>
-                                    }
-                                    rules={[{ required: true, message: "请输入接口地址" }]}
-                                >
-                                    <Input />
-                                </Form.Item>
-                            </Col>
-                            <Col span={24}>
-                                <Form.Item name="apiKey" label="API Key" rules={editingChannelIndex === null ? [{ required: true, message: "请输入 API Key" }] : []}>
-                                    <Input.Password placeholder={editingChannelIndex === null ? "" : "留空则沿用已保存的 API Key"} />
-                                </Form.Item>
-                            </Col>
-                            <Col span={24}>
-                                <Form.Item label="渠道可用模型">
-                                    <Space.Compact style={{ width: "100%" }}>
-                                        <Form.Item name="models" noStyle>
-                                            <Select mode="tags" showSearch={{ optionFilterProp: ["label", "value"] }} maxTagCount="responsive" tokenSeparators={[",", "\n"]} options={knownModels.map((model) => ({ label: modelLabel(model, { protocol: channelProtocol, baseUrl: channelBaseUrl }), value: model }))} />
+                                                                </>
+                                                            )}
+                                                            <Col xs={24} md={isWebDAV ? 4 : 3}>
+                                                                <Form.Item name={[field.name, "enabled"]} label="启用" valuePropName="checked">
+                                                                    <Switch
+                                                                        onChange={(checked) => {
+                                                                            if (!checked) return;
+                                                                            const providers = form.getFieldValue(["private", "storage", "providers"]) || [];
+                                                                            const type = form.getFieldValue(["private", "storage", "providers", field.name, "type"]);
+                                                                            providers.forEach((item: AdminStorageProvider, i: number) => {
+                                                                                if (i !== field.name && item.type !== type) {
+                                                                                    form.setFieldValue(["private", "storage", "providers", i, "enabled"], false);
+                                                                                }
+                                                                            });
+                                                                        }}
+                                                                    />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            {isWebDAV && weightField}
+                                                            {isWebDAV ? (
+                                                                <>
+                                                                    <Col xs={24} md={6}>
+                                                                        <Form.Item name={[field.name, "pathPrefix"]} label="远程目录">
+                                                                            <Input placeholder="请输入远程目录" />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={24} md={6}>
+                                                                        <Form.Item name={[field.name, "username"]} label="用户名">
+                                                                            <Input />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={24} md={6}>
+                                                                        <Form.Item name={[field.name, "password"]} label="密码 / 应用密码">
+                                                                            <Input.Password placeholder="留空沿用已保存密码" />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={0} md={6} />
+                                                                </>
+                                                            ) : (
+                                                                <>
+                                                                    <Col xs={24} md={6}>
+                                                                        <Form.Item name={[field.name, "accessKeyId"]} label="Access Key ID">
+                                                                            <Input />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={24} md={6}>
+                                                                        <Form.Item name={[field.name, "secretAccessKey"]} label="Secret Access Key">
+                                                                            <Input.Password placeholder="留空沿用已保存密钥" />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={24} md={6}>
+                                                                        <Form.Item name={[field.name, "publicBaseUrl"]} label="公开访问域名">
+                                                                            <Input placeholder="可选，不填则走后端代理读取" />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    <Col xs={24} md={3}>
+                                                                        <Form.Item name={[field.name, "pathPrefix"]} label="路径前缀">
+                                                                            <Input placeholder="canvas" />
+                                                                        </Form.Item>
+                                                                    </Col>
+                                                                    {weightField}
+                                                                </>
+                                                            )}
+                                                            <Col xs={24} md={4}>
+                                                                <Form.Item label="已用容量" style={{ marginBottom: 0 }}>
+                                                                    <Typography.Text>{formatStorageBytes(provider.capacityBytes || 0)}</Typography.Text>
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={24} md={5}>
+                                                                <Form.Item name={[field.name, "capacityCheckedAt"]} label="统计时间" style={{ marginBottom: 0 }}>
+                                                                    <Input disabled />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={24} md={3}>
+                                                                <Form.Item name={[field.name, "capacityExceeded"]} label="超限" valuePropName="checked" style={{ marginBottom: 0 }}>
+                                                                    <Switch disabled />
+                                                                </Form.Item>
+                                                            </Col>
+                                                        </Row>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                </Form.List>
+                            </div>
+
+                            <div className={activeSection === "system" ? "space-y-5" : "hidden"}>
+                                <div>
+                                    <h3 className="m-0 text-base font-semibold">日志与同步</h3>
+                                    <p className="m-0 mt-1 text-xs text-stone-500 dark:text-stone-400">私有配置，管理 AI 调用日志留存策略和内置提示词定时同步任务。</p>
+                                </div>
+                                <div className="space-y-4 rounded-xl border border-stone-200 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-900/40">
+                                    <div className="text-sm font-medium">AI 调用日志</div>
+                                    <div className="grid gap-3 md:grid-cols-2">
+                                        <Form.Item name={["private", "aiLog", "localDirectReportEnabled"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                            <SettingSwitchCard title="本地直连日志上报" description="关闭后本地直连不上报；云端渠道仍默认记录。" />
                                         </Form.Item>
-                                        <Button onClick={() => openChannelModelSelector()}>选择模型</Button>
-                                    </Space.Compact>
-                                </Form.Item>
-                            </Col>
-                            </> : <Col span={24} className="mb-3">
-                                <WorkflowChannelPane
-                                    key={`${editingChannelIndex ?? "new"}:${workflowChannelDraft.id}:${workflowChannelDraft.protocol}`}
-                                    channel={workflowChannelDraft as WorkflowChannelSettings}
-                                    workflows={workflowChannelDraft.workflows || []}
-                                    token={token || ""}
-                                    admin={{ index: editingChannelIndex ?? undefined, channel: workflowChannelDraft }}
-                                    onChannelChange={(patch) => { channelForm.setFieldsValue(patch); setWorkflowChannelDraft((current) => ({ ...current, ...patch })); }}
-                                    onBridgeDeleted={(bridgeId) => {
-                                        const nextChannels = channels.map((channel) => channel.protocol === "comfyui" && channel.bridgeId === bridgeId ? { ...channel, bridgeId: "" } : channel);
-                                        setChannels(nextChannels);
-                                        form.setFieldValue(["private", "channels"], nextChannels);
-                                        channelForm.setFieldValue("bridgeId", "");
-                                        setWorkflowChannelDraft((current) => current.bridgeId === bridgeId ? { ...current, bridgeId: "" } : current);
-                                    }}
-                                    onWorkflowsChange={(workflows) => { channelForm.setFieldValue("workflows", workflows); setWorkflowChannelDraft((current) => ({ ...current, workflows })); }}
-                                    onBeforeTest={async () => {
-                                        const saved = editingChannelIndex === null ? undefined : channels[editingChannelIndex];
-                                        if (!saved?.id) throw new Error("请先保存渠道后再测试");
-                                        const draft = normalizeChannel({ ...workflowChannelDraft, ...channelForm.getFieldsValue(true) });
-                                        if (JSON.stringify(draft) !== JSON.stringify(normalizeChannel(saved))) throw new Error("当前配置有未保存修改，请先保存后再测试");
-                                        return saved.id;
-                                    }}
-                                />
-                            </Col>}
-                            <Col span={24}>
-                                <Form.Item name="remark" label="备注">
-                                    <Input.TextArea rows={3} />
-                                </Form.Item>
-                            </Col>
-                        </Row>
-                    </Form>
-                </Drawer>
-                {isModelSelectorOpen ? (
-                    <ChannelModelSelectorModal
-                        channel={channelForm.getFieldsValue(true)}
-                        parameterTranslation={channelForm.getFieldValue("parameterTranslation") || ""}
-                        models={channelForm.getFieldValue("models") || []}
-                        onCancel={closeChannelModelSelector}
-                        onConfirm={confirmChannelModelSelector}
-                        onFetchModels={fetchChannelModelList}
-                        onModelsFetched={rememberModels}
-                    />
-                ) : null}
+                                        <Form.Item name={["private", "aiLog", "cleanup", "enabled"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                            <SettingSwitchCard title="开启自动清理" description="日志按天写入本地文件，不保存到 SQLite。" />
+                                        </Form.Item>
+                                    </div>
+                                    <div className="grid gap-4 md:grid-cols-2">
+                                        <Form.Item name={["private", "aiLog", "cleanup", "retentionDays"]} label="保留天数" extra="默认保留 14 天，超过后定时删除对应日期日志文件" style={{ marginBottom: 0 }}>
+                                            <InputNumber min={1} precision={0} className="!w-full" />
+                                        </Form.Item>
+                                        <Form.Item name={["private", "aiLog", "cleanup", "cron"]} label="清理 Cron" style={{ marginBottom: 0 }}>
+                                            <Input placeholder="0 3 * * *" />
+                                        </Form.Item>
+                                    </div>
+                                </div>
+                                <div className="space-y-4 rounded-xl border border-stone-200 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-900/40">
+                                    <div className="flex items-center justify-between gap-3">
+                                        <div>
+                                            <div className="text-sm font-medium">提示词定时同步</div>
+                                            <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">默认每天 0 点同步内置 GitHub 远程提示词源。</div>
+                                        </div>
+                                        <Form.Item name={["private", "promptSync", "enabled"]} valuePropName="checked" style={{ marginBottom: 0 }}>
+                                            <Switch />
+                                        </Form.Item>
+                                    </div>
+                                    <Form.Item name={["private", "promptSync", "cron"]} label="Cron 表达式" style={{ marginBottom: 0 }}>
+                                        <Input placeholder="0 0 * * *" />
+                                    </Form.Item>
+                                </div>
+                            </div>
+                        </Form>
+
+                        {activeSection === "json" ? (
+                            <div className="space-y-4">
+                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                    <Segmented
+                                        value={jsonTab}
+                                        onChange={(value) => setJsonTab(value as SettingsTabKey)}
+                                        options={[
+                                            { label: "公开配置（对外暴露）", value: "public" },
+                                            { label: "私有配置（仅后台保存）", value: "private" },
+                                        ]}
+                                    />
+                                    <Space>
+                                        {jsonError ? (
+                                            <Tag color="error">{jsonError}</Tag>
+                                        ) : (
+                                            <Tag color="success" icon={<CheckCircleOutlined />}>
+                                                JSON 格式正确
+                                            </Tag>
+                                        )}
+                                        <Button icon={<FormatPainterOutlined />} onClick={() => formatJson(jsonTab)}>
+                                            格式化
+                                        </Button>
+                                    </Space>
+                                </div>
+                                <div style={{ overflow: "hidden", border: "1px solid var(--ant-color-border)", borderRadius: 8 }}>
+                                    <CodeMirror
+                                        value={activeJsonText}
+                                        height="520px"
+                                        extensions={[json(), jsonEditorTheme]}
+                                        basicSetup={{ foldGutter: true, lineNumbers: true, highlightActiveLine: true, highlightActiveLineGutter: true }}
+                                        theme="none"
+                                        onChange={(value) => setJsonText((current) => ({ ...current, [jsonTab]: value }))}
+                                        style={{ fontSize: 13 }}
+                                    />
+                                </div>
+                            </div>
+                        ) : null}
+                    </div>
+                </div>
+            </div>
+
+            {isWorkflowModalOpen && activeChannel && isWorkflowProtocol(activeChannel.protocol) ? (
                 <Modal
-                    title={
-                        <Space>
-                            {testChannel?.name || "渠道"} 渠道的模型测试<Typography.Text type="secondary">共 {testChannel?.models.length || 0} 个模型</Typography.Text>
-                        </Space>
-                    }
-                    open={testChannelIndex !== null}
-                    width={920}
-                    onCancel={closeTestDialog}
+                    title={`${activeChannel.name || "工作流渠道"} · ${activeChannel.protocol === "runninghub" ? "RunningHub" : "ComfyUI"} 工作流`}
+                    open
+                    width="75vw"
+                    centered
+                    onCancel={() => setIsWorkflowModalOpen(false)}
                     footer={
                         <Space>
-                            <Button onClick={closeTestDialog}>取消</Button>
-                            <Button type="primary" disabled={!selectedTestModels.length || testingModels.length > 0} onClick={() => void batchTestModels()}>
-                                批量测试 {selectedTestModels.length} 个模型
+                            <Button onClick={() => setIsWorkflowModalOpen(false)}>关闭</Button>
+                            <Button type="primary" loading={isSaving} disabled={!hasLoaded || isLoading || measuringProviderIndex !== null} onClick={() => void saveSettings()}>
+                                保存设置
                             </Button>
                         </Space>
                     }
-                    destroyOnHidden
+                    styles={{ body: { maxHeight: "76vh", overflowY: "auto" } }}
                 >
-                    <Flex vertical gap={12}>
-                        <Typography.Text type="secondary">测试会向选中模型发送最小测试请求，用于确认渠道是否有响应。</Typography.Text>
-                        <Input.Search placeholder="搜索模型..." allowClear value={testKeyword} onChange={(event) => setTestKeyword(event.target.value)} />
-                        <Table
-                            rowKey="model"
-                            pagination={false}
-                            scroll={{ y: 420 }}
-                            dataSource={testModels.map((model) => ({ model }))}
-                            rowSelection={{
-                                selectedRowKeys: selectedTestModels,
-                                onChange: (keys) => setSelectedTestModels(keys.map(String)),
-                            }}
-                            columns={[
-                                { title: "模型名称", dataIndex: "model", render: (value) => <Typography.Text strong title={value}>{modelLabel(value, testChannel)}</Typography.Text> },
-                                {
-                                    title: "状态",
-                                    dataIndex: "model",
-                                    width: 260,
-                                    render: (value) => {
-                                        if (testingModels.includes(value)) return <Tag icon={<LoadingOutlined className="animate-spin" />}>测试中</Tag>;
-                                        const result = testResults[value];
-                                        if (!result) return <Tag>未开始</Tag>;
-                                        return result.status === "success" ? (
-                                            <Space size={6} wrap>
-                                                <Tag color="success">成功</Tag>
-                                                <Typography.Text type="secondary">请求时长: {result.duration}</Typography.Text>
-                                                {result.message && result.message !== "ok" ? <Typography.Text type="secondary">{result.message}</Typography.Text> : null}
-                                            </Space>
-                                        ) : (
-                                            <Typography.Text type="danger">{result.message}</Typography.Text>
-                                        );
-                                    },
-                                },
-                                {
-                                    title: "操作",
-                                    key: "actions",
-                                    width: 120,
-                                    render: (_, item) => (
-                                        <Button size="small" loading={testingModels.includes(item.model)} onClick={() => void testModelOnline(item.model)}>
-                                            测试
-                                        </Button>
-                                    ),
-                                },
-                            ]}
-                        />
-                    </Flex>
+                    <WorkflowChannelPane
+                        key={`${activeChannel.id}:${activeChannel.protocol}`}
+                        channel={activeChannel as WorkflowChannelSettings}
+                        workflows={activeChannel.workflows || []}
+                        token={token || ""}
+                        admin={{ index: activeMatchedSaved?.index, channel: activeChannel }}
+                        onChannelChange={(patch) => patchActiveChannel(patch)}
+                        onBridgeDeleted={(bridgeId) => updateChannels(channels.map((channel) => channel.protocol === "comfyui" && channel.bridgeId === bridgeId ? { ...channel, bridgeId: "" } : channel))}
+                        onWorkflowsChange={(workflows) => patchActiveChannel({ workflows })}
+                        onBeforeTest={async () => {
+                            const saved = savedSnapshot?.private.channels.find((item) => item.id === activeChannel.id);
+                            if (!saved?.id) throw new Error("请先保存设置后再测试");
+                            if (JSON.stringify(normalizeChannel(activeChannel)) !== JSON.stringify(normalizeChannel(saved))) throw new Error("当前配置有未保存修改，请先保存设置后再测试");
+                            return saved.id;
+                        }}
+                    />
                 </Modal>
-            </Flex>
+            ) : null}
+
+            {isModelSelectorOpen && activeChannel ? (
+                <ChannelModelSelectorModal
+                    channel={activeChannel}
+                    parameterTranslation={activeChannel.parameterTranslation || ""}
+                    models={activeChannel.models || []}
+                    onCancel={() => setIsModelSelectorOpen(false)}
+                    onConfirm={confirmChannelModelSelector}
+                    onFetchModels={fetchChannelModelList}
+                />
+            ) : null}
+
+            <Modal
+                title={
+                    <Space>
+                        {testChannel?.name || "渠道"} 渠道的模型测试<Typography.Text type="secondary">共 {testChannel?.models.length || 0} 个模型</Typography.Text>
+                    </Space>
+                }
+                open={testChannelIndex !== null}
+                width={920}
+                onCancel={closeTestDialog}
+                footer={
+                    <Space>
+                        <Button onClick={closeTestDialog}>取消</Button>
+                        <Button type="primary" disabled={!selectedTestModels.length || testingModels.length > 0} onClick={() => void batchTestModels()}>
+                            批量测试 {selectedTestModels.length} 个模型
+                        </Button>
+                    </Space>
+                }
+                destroyOnHidden
+            >
+                <Flex vertical gap={12}>
+                    <Typography.Text type="secondary">测试会向选中模型发送最小测试请求，用于确认渠道是否有响应。</Typography.Text>
+                    <Input.Search placeholder="搜索模型..." allowClear value={testKeyword} onChange={(event) => setTestKeyword(event.target.value)} />
+                    <Table
+                        rowKey="model"
+                        pagination={false}
+                        scroll={{ y: 420 }}
+                        dataSource={testModels.map((model) => ({ model }))}
+                        rowSelection={{
+                            selectedRowKeys: selectedTestModels,
+                            onChange: (keys) => setSelectedTestModels(keys.map(String)),
+                        }}
+                        columns={[
+                            { title: "模型名称", dataIndex: "model", render: (value) => <Typography.Text strong title={value}>{modelLabel(value, testChannel)}</Typography.Text> },
+                            {
+                                title: "状态",
+                                dataIndex: "model",
+                                width: 260,
+                                render: (value) => {
+                                    if (testingModels.includes(value)) return <Tag icon={<LoadingOutlined className="animate-spin" />}>测试中</Tag>;
+                                    const result = testResults[value];
+                                    if (!result) return <Tag>未开始</Tag>;
+                                    return result.status === "success" ? (
+                                        <Space size={6} wrap>
+                                            <Tag color="success">成功</Tag>
+                                            <Typography.Text type="secondary">请求时长: {result.duration}</Typography.Text>
+                                            {result.message && result.message !== "ok" ? <Typography.Text type="secondary">{result.message}</Typography.Text> : null}
+                                        </Space>
+                                    ) : (
+                                        <Typography.Text type="danger">{result.message}</Typography.Text>
+                                    );
+                                },
+                            },
+                            {
+                                title: "操作",
+                                key: "actions",
+                                width: 120,
+                                render: (_, item) => (
+                                    <Button size="small" loading={testingModels.includes(item.model)} onClick={() => void testModelOnline(item.model)}>
+                                        测试
+                                    </Button>
+                                ),
+                            },
+                        ]}
+                    />
+                </Flex>
+            </Modal>
         </main>
     );
 }
@@ -1259,6 +1318,7 @@ function newAdminStorageProvider(type: AdminStorageProvider["type"], providers: 
     const template = type === "webdav" ? emptyWebDAVStorageProvider : emptyS3StorageProvider;
     return {
         ...template,
+        id: `storage-${nanoid(16)}`,
         enabled: !providers.some((provider) => provider.enabled && provider.type !== type),
     };
 }
@@ -1311,9 +1371,9 @@ function removeModelCost(form: any, setModelCosts: (items: AdminModelCost[]) => 
 }
 
 function mergeChannelApiKeys(currentChannels: AdminModelChannel[], saved: AdminSettings): AdminSettings {
-    const channels = saved.private.channels.map((item, index) => {
-        const source = isWorkflowProtocol(item.protocol) ? currentChannels.find((channel) => channel.id === item.id && channel.protocol === item.protocol) : currentChannels[index];
-        return { ...item, apiKey: source?.apiKey || item.apiKey, uploadApiKey: source?.uploadApiKey || item.uploadApiKey };
+    const channels = saved.private.channels.map((item) => {
+        const source = currentChannels.find((channel) => Boolean(channel.id && channel.id === item.id && channel.protocol === item.protocol && normalizeBaseUrl(channel.baseUrl) === normalizeBaseUrl(item.baseUrl)));
+        return { ...item, apiKey: item.apiKey || source?.apiKey || "", uploadApiKey: item.uploadApiKey || source?.uploadApiKey || "" };
     });
     return {
         public: saved.public,
@@ -1329,8 +1389,20 @@ function collectChannelWorkflows(channels: AdminModelChannel[]) {
     return channels.flatMap((channel) => isWorkflowProtocol(channel.protocol) ? (channel.workflows || []).filter((entry) => entry.enabled && entry.provider === channel.protocol).map((entry) => ({ label: `${channel.name} · ${entry.title || entry.workflowId}（工作流）`, value: `workflow:system:${channel.id}:${entry.kind}:${entry.workflowId}` })) : []);
 }
 
-function collectKnownModels(settings: AdminSettings) {
-    return uniqueModels([...(settings.public.modelChannel.availableModels || []), ...(settings.public.modelChannel.modelCosts || []).map((item) => item.model), ...settings.private.channels.flatMap((channel) => channel.models || [])]);
+function normalizeBaseUrl(url = "") {
+    return url.trim().replace(/\/+$/, "");
+}
+
+function SettingSwitchCard({ title, description, checked, onChange }: { title: string; description: string; checked?: boolean; onChange?: (checked: boolean) => void }) {
+    return (
+        <div className="rounded-lg border border-stone-200 px-3.5 py-2.5 dark:border-stone-800">
+            <div className="flex items-center justify-between gap-3">
+                <div className="text-sm font-medium">{title}</div>
+                <Switch checked={checked} onChange={onChange} />
+            </div>
+            <div className="mt-1 text-xs leading-5 text-stone-500 dark:text-stone-400">{description}</div>
+        </div>
+    );
 }
 
 function uniqueModels(models: string[]) {
@@ -1340,12 +1412,6 @@ function uniqueModels(models: string[]) {
 function filterModels(models: string[], options: string[]) {
     const optionSet = new Set(options);
     return uniqueModels(models).filter((model) => optionSet.has(model));
-}
-
-function modelSummary(models: string[]) {
-    if (!models.length) return "未配置模型";
-    const preview = models.slice(0, 3).join(", ");
-    return models.length > 3 ? `${models.length} 个模型：${preview}...` : preview;
 }
 
 function formatStorageBytes(bytes: number) {
@@ -1365,28 +1431,29 @@ function parseTabJson(tab: "private", value: string): AdminSettings["private"] |
 function parseTabJson(tab: SettingsTabKey, value: string): AdminSettings[SettingsTabKey] | null;
 function parseTabJson(tab: SettingsTabKey, value: string): AdminSettings[SettingsTabKey] | null {
     try {
-        return tab === "public" ? normalizePublicSetting(JSON.parse(value) as Partial<AdminSettings["public"]>) : normalizePrivateSetting(JSON.parse(value) as Partial<AdminSettings["private"]>);
+        const parsed = JSON.parse(value);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        return tab === "public" ? normalizePublicSetting(parsed as Partial<AdminSettings["public"]>) : normalizePrivateSetting(parsed as Partial<AdminSettings["private"]>);
     } catch {
         return null;
     }
 }
 
-async function collectSettings(form: any, editorMode: Record<SettingsTabKey, EditorMode>, jsonText: Record<SettingsTabKey, string>, message: { error: (value: string) => void }) {
-    const values = normalizeSettings(form.getFieldsValue(true) as AdminSettings);
-    if (editorMode.public === "json") {
+function collectSettings(form: any, isJsonMode: boolean, jsonText: Record<SettingsTabKey, string>, channels: AdminModelChannel[], message: { error: (value: string) => void }) {
+    const raw = form.getFieldsValue(true) as AdminSettings;
+    const values = normalizeSettings({ ...raw, private: { ...raw.private, channels } });
+    if (isJsonMode) {
         const publicSetting = parseTabJson("public", jsonText.public);
         if (!publicSetting) {
             message.error("公开配置 JSON 格式不正确");
             return null;
         }
-        values.public = publicSetting;
-    }
-    if (editorMode.private === "json") {
         const privateSetting = parseTabJson("private", jsonText.private);
         if (!privateSetting) {
             message.error("私有配置 JSON 格式不正确");
             return null;
         }
+        values.public = publicSetting;
         values.private = privateSetting;
     }
     values.public.modelChannel.availableModels = filterModels(values.public.modelChannel.availableModels, collectChannelModels(values.private.channels));
@@ -1396,7 +1463,8 @@ async function collectSettings(form: any, editorMode: Record<SettingsTabKey, Edi
 
 function getJsonError(value: string) {
     try {
-        JSON.parse(value);
+        const parsed = JSON.parse(value);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "根节点必须是 JSON 对象";
         return "";
     } catch (error) {
         return error instanceof Error ? error.message : "JSON 格式不正确";

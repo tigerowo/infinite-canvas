@@ -399,20 +399,27 @@ func MeasureAdminStorageProvider(index int, providerInput *model.StorageProvider
 	}
 	settings = normalizeSettings(settings)
 	storage := settings.Private.Storage
-	if index < 0 || index >= len(storage.Providers) {
-		return StorageCapacityResult{}, errors.New("对象存储配置不存在")
+	targetIndex := -1
+	if providerInput != nil {
+		inputID := strings.TrimSpace(providerInput.ID)
+		for i, item := range storage.Providers {
+			if inputID != "" && item.ID == inputID {
+				targetIndex = i
+				break
+			}
+		}
+	} else if index >= 0 && index < len(storage.Providers) {
+		targetIndex = index
 	}
-	provider := storage.Providers[index]
+	if targetIndex < 0 {
+		return StorageCapacityResult{}, errors.New("对象存储配置不存在，请先保存设置")
+	}
+	savedProvider := storage.Providers[targetIndex]
+	provider := savedProvider
 	if providerInput != nil {
 		provider = normalizeStorageProvider(*providerInput)
-		provider.SecretAccessKey = storage.Providers[index].SecretAccessKey
-		provider.Password = storage.Providers[index].Password
-		if strings.TrimSpace(providerInput.SecretAccessKey) != "" {
-			provider.SecretAccessKey = providerInput.SecretAccessKey
-		}
-		if strings.TrimSpace(providerInput.Password) != "" {
-			provider.Password = providerInput.Password
-		}
+		provider.ID = savedProvider.ID
+		inheritSavedStorageSecrets(&provider, savedProvider)
 	}
 	bytes, err := measureStorageProvider(provider)
 	if err != nil {
@@ -429,7 +436,7 @@ func MeasureAdminStorageProvider(index int, providerInput *model.StorageProvider
 	if provider.CapacityExceeded {
 		provider.Enabled = false
 	}
-	storage.Providers[index] = provider
+	storage.Providers[targetIndex] = provider
 	settings.Private.Storage = storage
 	if _, err := repository.SaveSettings(settings, now()); err != nil {
 		return StorageCapacityResult{}, err

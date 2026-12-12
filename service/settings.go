@@ -306,13 +306,13 @@ func keepPrivateAPIKeys(settings *model.Settings, saved model.Settings) {
 			if strings.TrimSpace(settings.Private.Channels[i].APIKey) != "" {
 				continue
 			}
-			if channel, ok := findSavedChannel(settings.Private.Channels[i], saved.Private.Channels, i); ok {
+			if channel, ok := findSavedChannel(settings.Private.Channels[i], saved.Private.Channels); ok {
 				settings.Private.Channels[i].APIKey = channel.APIKey
 			}
 			continue
 		}
 		for _, channel := range saved.Private.Channels {
-			if channel.ID != settings.Private.Channels[i].ID || channel.Protocol != settings.Private.Channels[i].Protocol {
+			if channel.ID != settings.Private.Channels[i].ID || !sameSavedChannelEndpoint(channel, settings.Private.Channels[i]) {
 				continue
 			}
 			if strings.TrimSpace(settings.Private.Channels[i].APIKey) == "" {
@@ -332,14 +332,15 @@ func keepPrivateAuthSecrets(settings *model.Settings, saved model.Settings) {
 	}
 }
 
-func findSavedChannel(channel model.ModelChannel, saved []model.ModelChannel, index int) (model.ModelChannel, bool) {
+func sameSavedChannelEndpoint(a, b model.ModelChannel) bool {
+	return a.Protocol == b.Protocol && normalizeModelChannelBaseURL(a.BaseURL) == normalizeModelChannelBaseURL(b.BaseURL)
+}
+
+func findSavedChannel(channel model.ModelChannel, saved []model.ModelChannel) (model.ModelChannel, bool) {
 	for _, item := range saved {
-		if item.Name == channel.Name && item.BaseURL == channel.BaseURL {
+		if channel.ID != "" && item.ID == channel.ID && sameSavedChannelEndpoint(item, channel) {
 			return item, true
 		}
-	}
-	if index >= 0 && index < len(saved) {
-		return saved[index], true
 	}
 	return model.ModelChannel{}, false
 }
@@ -538,26 +539,25 @@ func isWorkflowChannelProtocol(protocol string) bool {
 }
 
 func resolveAdminChannel(index *int, channel model.ModelChannel) (model.ModelChannel, error) {
+	rawID := strings.TrimSpace(channel.ID)
 	resolved := normalizeModelChannel(channel)
-	if strings.TrimSpace(resolved.APIKey) == "" {
+	if rawID != "" {
+		resolved.ID = rawID
+	}
+	if strings.TrimSpace(resolved.APIKey) == "" && rawID != "" {
 		settings, err := repository.GetSettings()
 		if err != nil {
 			return model.ModelChannel{}, err
 		}
 		saved := normalizePrivateSetting(settings.Private).Channels
-		if index != nil && *index >= 0 && *index < len(saved) {
-			if resolved.APIKey == "" {
-				resolved.APIKey = saved[*index].APIKey
-			}
-			if resolved.BaseURL == "" {
-				resolved.BaseURL = saved[*index].BaseURL
-			}
+		if index != nil && *index >= 0 && *index < len(saved) && saved[*index].ID == rawID && sameSavedChannelEndpoint(saved[*index], resolved) {
+			resolved.APIKey = saved[*index].APIKey
 			if resolved.Name == "" {
 				resolved.Name = saved[*index].Name
 			}
 		}
 		if resolved.APIKey == "" {
-			if savedChannel, ok := findSavedChannel(resolved, saved, -1); ok {
+			if savedChannel, ok := findSavedChannel(resolved, saved); ok {
 				resolved.APIKey = savedChannel.APIKey
 			}
 		}
@@ -997,36 +997,31 @@ func (err safeMessageError) SafeMessage() string {
 	return err.message
 }
 
+func inheritSavedStorageSecrets(target *model.StorageProvider, saved model.StorageProvider) {
+	if saved.Type != target.Type || saved.Endpoint != target.Endpoint {
+		return
+	}
+	if target.Type == model.StorageProviderTypeS3 && saved.Bucket == target.Bucket && saved.AccessKeyID == target.AccessKeyID && strings.TrimSpace(target.SecretAccessKey) == "" {
+		target.SecretAccessKey = saved.SecretAccessKey
+	}
+	if target.Type == model.StorageProviderTypeWebDAV && saved.Username == target.Username && strings.TrimSpace(target.Password) == "" {
+		target.Password = saved.Password
+	}
+}
+
 func keepPrivateStorageSecrets(settings *model.Settings, saved model.Settings) {
 	for i := range settings.Private.Storage.Providers {
 		current := &settings.Private.Storage.Providers[i]
 		if strings.TrimSpace(current.SecretAccessKey) != "" && strings.TrimSpace(current.Password) != "" {
 			continue
 		}
-		if provider, ok := findSavedStorageProvider(*current, saved.Private.Storage.Providers, i); ok {
-			if strings.TrimSpace(current.SecretAccessKey) == "" {
-				current.SecretAccessKey = provider.SecretAccessKey
-			}
-			if strings.TrimSpace(current.Password) == "" {
-				current.Password = provider.Password
+		for _, item := range saved.Private.Storage.Providers {
+			if current.ID != "" && item.ID == current.ID {
+				inheritSavedStorageSecrets(current, item)
+				break
 			}
 		}
 	}
-}
-
-func findSavedStorageProvider(provider model.StorageProvider, saved []model.StorageProvider, index int) (model.StorageProvider, bool) {
-	for _, item := range saved {
-		if provider.ID != "" && item.ID == provider.ID {
-			return item, true
-		}
-		if item.Type == provider.Type && item.Name == provider.Name && item.Endpoint == provider.Endpoint && item.Bucket == provider.Bucket && (provider.Type != model.StorageProviderTypeWebDAV || item.PathPrefix == provider.PathPrefix) {
-			return item, true
-		}
-	}
-	if index >= 0 && index < len(saved) && saved[index].Type == provider.Type {
-		return saved[index], true
-	}
-	return model.StorageProvider{}, false
 }
 
 func validateEnabledStorageProviderTypes(providers []model.StorageProvider) error {
@@ -1097,6 +1092,7 @@ func normalizeStorageProvider(provider model.StorageProvider) model.StorageProvi
 	if provider.Type == model.StorageProviderTypeS3 && provider.Region == "" {
 		provider.Region = "auto"
 	}
+	provider.ID = strings.TrimSpace(provider.ID)
 	if provider.ID == "" {
 		provider.ID = stableStorageProviderID(provider)
 	}
