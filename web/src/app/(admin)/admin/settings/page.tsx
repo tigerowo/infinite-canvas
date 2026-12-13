@@ -97,7 +97,7 @@ export default function AdminSettingsPage() {
         ...publicModels,
     ]), [channels, publicModels, publicVideoModels]);
     const publicWorkflows = Form.useWatch(["public", "modelChannel", "availableWorkflows"], form) || [];
-    const storageProviders = Form.useWatch(["private", "storage", "providers"], form) || [];
+    const storageProviders = Form.useWatch(["private", "storage", "providers"], { form, preserve: true }) || [];
     const activeChannel = channels[activeChannelIndex];
     const findMatchedSavedChannel = (channel: AdminModelChannel) => {
         const index = savedChannels.findIndex(
