@@ -4,6 +4,7 @@ import { executeParameterTranslation, findParameterTranslation, normalizeTransla
 import { isMiniMaxChannel, miniMaxModels } from "@/lib/minimax-video";
 import { dataUrlToFile, detectedImageMime, imageMime } from "@/lib/image-utils";
 import { isKIESeedreamLayerDecompositionModel } from "@/lib/kie-models";
+import { aspectOptions } from "@/components/image-settings-panel";
 import { isMimoChannel, mimoModels } from "@/lib/mimo-tts";
 import { isMiniMaxOfficialBaseUrl, miniMaxImageModels, modelChannelAttributionHeaders, modelChannelDefaultBaseUrls } from "@/lib/model-channel";
 import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig, normalizeGeminiBaseUrl } from "@/lib/gemini";
@@ -144,6 +145,10 @@ function greatestCommonDivisor(a: number, b: number) {
 
 function resolveSize(quality: string, ratio: string, basePixels = QUALITY_BASE[quality]): string | undefined {
     if (!basePixels || ratio === "auto" || !ratio) return undefined;
+    if (basePixels === QUALITY_BASE.low) {
+        const preset = aspectOptions.find((item) => item.value === ratio && item.width > 0 && item.height > 0);
+        if (preset) return `${preset.width}x${preset.height}`;
+    }
 
     const parts = ratio.split(":");
     if (parts.length !== 2) return undefined;
