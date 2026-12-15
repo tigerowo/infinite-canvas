@@ -13,6 +13,7 @@ import { formatBytes, formatDuration } from "@/lib/image-utils";
 import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
+import { AudioWaveformCanvas, useAudioWaveform } from "./canvas-audio-waveform";
 import { CanvasNodeType, type CanvasNodeData, type Position } from "../types";
 import { isCanvasImageNodeType } from "../utils/canvas-panorama";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
@@ -400,6 +401,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     style={
                         {
                             background: isGroup ? "transparent" : hasImageContent || hasVideoContent ? "transparent" : theme.node.fill,
+                            pointerEvents: referenceSelectionState && hasAudioContent ? "none" : undefined,
                             "--batch-from-x": `${batchMotion?.x || 0}px`,
                             "--batch-from-y": `${batchMotion?.y || 0}px`,
                             "--batch-from-rotate": `${6 + (batchMotion?.index || 0) * 4}deg`,
@@ -764,21 +766,77 @@ function VideoNodeContent({ node, theme, isSelected, onViewImage, onResize, onCo
     );
 }
 
-function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
-    if (!node.metadata?.content)
+function AudioNodeContent({ node, theme, isSelected }: NodeContentRendererProps) {
+    const src = node.metadata?.content;
+    const peaks = useAudioWaveform(src, node.metadata?.storageKey, node.metadata?.bytes);
+    const audioRef = useRef<HTMLAudioElement | null>(null);
+    const waveRef = useRef<HTMLDivElement | null>(null);
+    const cleanupRef = useRef<(() => void) | null>(null);
+    const [playing, setPlaying] = useState(false);
+    const [duration, setDuration] = useState(0);
+    const [currentTime, setCurrentTime] = useState(0);
+
+    useEffect(() => () => cleanupRef.current?.(), []);
+    useEffect(() => {
+        if (!playing) return;
+        const pauseOutside = (event: PointerEvent) => {
+            if (event.button === 0 && event.target instanceof Node && !audioRef.current?.closest("[data-node-id]")?.contains(event.target)) audioRef.current?.pause();
+        };
+        window.addEventListener("pointerdown", pauseOutside, true);
+        let frame = 0;
+        const tick = () => { if (audioRef.current) setCurrentTime(audioRef.current.currentTime); frame = requestAnimationFrame(tick); };
+        frame = requestAnimationFrame(tick);
+        return () => {
+            cancelAnimationFrame(frame);
+            window.removeEventListener("pointerdown", pauseOutside, true);
+        };
+    }, [playing]);
+
+    if (!src)
         return (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2" style={{ color: theme.node.placeholder }}>
                 <Music2 className="size-7 opacity-35" />
                 <span className="text-sm">空音频节点</span>
             </div>
         );
+
+    const pct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+    const fmt = (s: number) => `${String(Math.floor(Math.max(0, s) / 60)).padStart(2, "0")}:${String(Math.floor(Math.max(0, s) % 60)).padStart(2, "0")}`;
+    const startSeek = (event: React.PointerEvent<HTMLDivElement>) => {
+        const rect = waveRef.current?.getBoundingClientRect();
+        const audio = audioRef.current;
+        if (event.button !== 0 || !rect?.width || !audio || duration <= 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cleanupRef.current?.();
+        const seekAt = (clientX: number) => {
+            const next = Math.min(duration, Math.max(0, ((clientX - rect.left) / rect.width) * duration));
+            audio.currentTime = next;
+            setCurrentTime(next);
+        };
+        seekAt(event.clientX);
+        const onMove = (e: PointerEvent) => seekAt(e.clientX);
+        const cleanup = () => { window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", cleanup); window.removeEventListener("pointercancel", cleanup); cleanupRef.current = null; };
+        cleanupRef.current = cleanup;
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", cleanup);
+        window.addEventListener("pointercancel", cleanup);
+    };
+
     return (
-        <div className="flex h-full w-full flex-col justify-center gap-3 px-4" style={{ background: theme.node.fill, color: theme.node.text }}>
-            <div className="flex min-w-0 items-center gap-2 text-sm opacity-70">
-                <Music2 className="size-4 shrink-0" />
-                <span className="truncate">{node.title || "音频"}</span>
+        <div data-audio-player={isSelected || undefined} className="flex h-full w-full flex-col justify-between gap-2 px-4 py-3" style={{ background: theme.node.fill, color: theme.node.text }}>
+            <audio ref={audioRef} src={src} preload="metadata" onLoadStart={() => { setPlaying(false); setDuration(0); setCurrentTime(0); }} onDurationChange={(e) => { const d = e.currentTarget.duration; if (Number.isFinite(d) && d > 0) setDuration(d); }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => { setPlaying(false); setCurrentTime(duration); }} />
+            <div ref={waveRef} className="relative min-h-10 flex-1 cursor-pointer touch-none overflow-hidden rounded-lg py-1.5" style={{ background: theme.node.panel }} onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onPointerDown={startSeek}>
+                <AudioWaveformCanvas peaks={peaks} progressPct={pct} playedColor={theme.node.activeStroke} unplayedColor={theme.node.faint} />
+                {duration > 0 ? <div className="pointer-events-none absolute inset-y-1.5 w-0.5 -translate-x-1/2 rounded-full" style={{ left: `${pct}%`, background: theme.node.activeStroke }} /> : null}
             </div>
-            <audio src={node.metadata.content} controls className="w-full" data-canvas-no-zoom />
+            <div className="flex items-center justify-between text-[11px] tabular-nums opacity-75">
+                <span>{fmt(currentTime)}</span>
+                <button type="button" aria-label={playing ? "暂停" : "播放"} className="flex size-6 items-center justify-center rounded-full transition hover:opacity-80" style={{ background: theme.toolbar.activeBg, color: theme.toolbar.activeText }} onMouseDown={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); const audio = audioRef.current; if (audio) void (audio.paused ? audio.play().catch(() => {}) : audio.pause()); }}>
+                    {playing ? <Pause className="size-3" /> : <Play className="size-3" />}
+                </button>
+                <span>{fmt(duration)}</span>
+            </div>
         </div>
     );
 }

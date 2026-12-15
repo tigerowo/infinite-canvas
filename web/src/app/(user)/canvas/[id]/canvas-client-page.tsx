@@ -39,7 +39,7 @@ import {
     type CanvasAlignmentContext,
     type CanvasAlignmentGuides,
 } from "../utils/canvas-alignment";
-import { App, Button, Dropdown, Modal, Slider } from "antd";
+import { App, Button, Dropdown, Modal } from "antd";
 import { isCogVideoX3Model, modelKey, SEEDANCE_25_FLASH, supportsVideoFrameReferences } from "@/lib/video-model-capabilities";
 import { channelTranslationModelFields } from "@/stores/use-channel-translation-store";
 import { isMimoVoiceCloneModel } from "@/lib/mimo-tts";
@@ -63,6 +63,8 @@ import { CanvasNodeCropDialog, type CanvasImageCropRect } from "../components/ca
 import { CanvasNodeMaskEditDialog, type CanvasImageMaskEditPayload } from "../components/canvas-node-mask-edit-dialog";
 import { CanvasNodeSplitDialog, type CanvasImageSplitParams } from "../components/canvas-node-split-dialog";
 import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "../components/canvas-node-upscale-dialog";
+import { CanvasNodeAudioTrimDialog } from "../components/canvas-node-audio-trim-dialog";
+import { CanvasNodeVideoTrimDialog } from "../components/canvas-node-video-trim-dialog";
 import { buildNodeChatMessages, buildNodeGenerationContext, buildNodeGenerationInputs, hydrateNodeGenerationContext, type NodeGenerationContext, type NodeGenerationInput } from "../components/canvas-node-generation";
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "../components/canvas-node-hover-toolbar";
 import { InfiniteCanvas } from "../components/infinite-canvas";
@@ -427,12 +429,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const [infoNodeId, setInfoNodeId] = useState<string | null>(null);
     const [cropNodeId, setCropNodeId] = useState<string | null>(null);
     const [audioTrimNodeId, setAudioTrimNodeId] = useState<string | null>(null);
-    const [audioTrimStart, setAudioTrimStart] = useState(0);
-    const [audioTrimEnd, setAudioTrimEnd] = useState(0);
-    const [audioTrimDuration, setAudioTrimDuration] = useState(0);
-    const [audioTrimPlaying, setAudioTrimPlaying] = useState(false);
-    const [trimmingAudio, setTrimmingAudio] = useState(false);
-    const audioTrimRef = useRef<HTMLAudioElement | null>(null);
+    const [videoTrimNodeId, setVideoTrimNodeId] = useState<string | null>(null);
     const [maskEditNodeId, setMaskEditNodeId] = useState<string | null>(null);
     const [maskEditModel, setMaskEditModel] = useState("");
     const [maskEditChannelId, setMaskEditChannelId] = useState("");
@@ -1057,58 +1054,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const infoNode = infoNodeId ? nodeById.get(infoNodeId) || null : null;
     const cropNode = cropNodeId ? nodeById.get(cropNodeId) || null : null;
     const audioTrimNode = audioTrimNodeId ? nodeById.get(audioTrimNodeId) || null : null;
-    const audioTrimTooShort = Math.round((audioTrimEnd - audioTrimStart) * 100) < 50;
-
-    useEffect(() => {
-        setAudioTrimPlaying(false);
-        const src = audioTrimNode?.metadata?.content;
-        if (!src) return;
-
-        const audio = new Audio(src);
-        audioTrimRef.current = audio;
-        audio.preload = "metadata";
-        setAudioTrimStart(0);
-        setAudioTrimEnd(0);
-        setAudioTrimDuration(0);
-
-        audio.onloadedmetadata = () => {
-            const duration = Number.isFinite(audio.duration)
-                ? Math.floor(audio.duration * 100) / 100
-                : 0;
-            setAudioTrimDuration(duration);
-            setAudioTrimEnd(duration);
-        };
-        audio.onplay = () => setAudioTrimPlaying(true);
-        audio.onpause = () => setAudioTrimPlaying(false);
-        audio.onended = () => setAudioTrimPlaying(false);
-        audio.onerror = () => message.error("音频加载失败");
-
-        return () => {
-            audio.pause();
-            audio.removeAttribute("src");
-            audio.load();
-            audioTrimRef.current = null;
-        };
-    }, [audioTrimNode?.id, audioTrimNode?.metadata?.content, message]);
-
-    useEffect(() => {
-        if (!audioTrimPlaying) return;
-
-        let frame = 0;
-        const checkEnd = () => {
-            const audio = audioTrimRef.current;
-            if (!audio || audio.paused) return;
-
-            if (audio.currentTime >= audioTrimEnd) {
-                audio.pause();
-            } else {
-                frame = requestAnimationFrame(checkEnd);
-            }
-        };
-
-        frame = requestAnimationFrame(checkEnd);
-        return () => cancelAnimationFrame(frame);
-    }, [audioTrimPlaying, audioTrimEnd]);
+    const videoTrimNode = videoTrimNodeId ? nodeById.get(videoTrimNodeId) || null : null;
 
     const maskEditNode = maskEditNodeId ? nodeById.get(maskEditNodeId) || null : null;
     const maskEditConfig = maskEditNode ? buildGenerationConfig(effectiveConfig, maskEditNode, "image") : null;
@@ -2088,7 +2034,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         setPendingPanoramaImport(null);
         appendImportedImageNode(pendingPanoramaImport.image, pendingPanoramaImport.title, pendingPanoramaImport.position, type);
     }, [appendImportedImageNode, pendingPanoramaImport]);
-    const createVideoFileNode = useCallback(async (file: File, position: Position) => {
+    const createVideoFileNode = useCallback(async (file: File, position: Position | ((size: { width: number; height: number }) => Position)) => {
         const hideLoading = message.loading("正在上传视频...", 0);
         try {
             const video = await uploadMediaFile(file, "video");
@@ -2097,6 +2043,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setSelectedNodeIds(new Set([node.id]));
             setSelectedConnectionId(null);
             setDialogNodeId(node.id);
+            return node.id;
         } catch (error) {
             console.error("Upload video node failed:", error);
             message.error("视频上传失败");
@@ -2136,39 +2083,57 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const extractingAudioRef = useRef(new Set<string>());
 
-    const extractAudio = useCallback(async (node: CanvasNodeData, trim?: { start: number; end: number }) => {
-        if ((node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) || !node.metadata?.content || extractingAudioRef.current.has(node.id)) return;
-        extractingAudioRef.current.add(node.id);
-        if (trim) setTrimmingAudio(true);
-        const hideLoading = message.loading(trim ? "正在截取音频..." : "正在分离音频...", 0);
+    const extractAudio = useCallback(async (node: CanvasNodeData, trim?: { start: number; end?: number }, media?: Blob | { duration: number; signal: AbortSignal }) => {
+        const check = media instanceof Blob ? undefined : media;
+        if ((node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) || !node.metadata?.content || (!check && extractingAudioRef.current.has(node.id))) return;
+        if (!check) extractingAudioRef.current.add(node.id);
+        const hideLoading = message.loading(check ? "正在检查音频..." : trim ? "正在截取音频..." : "正在分离音频...", 0);
         let input: import("mediabunny").Input | undefined;
         let conversion: import("mediabunny").Conversion | undefined;
+        const onAbort = () => { void conversion?.cancel().catch(() => {}); input?.dispose(); };
+        check?.signal.addEventListener("abort", onAbort, { once: true });
 
         try {
-            if (trim && (!Number.isFinite(trim.start) || !Number.isFinite(trim.end) || trim.start < 0 || Math.round((trim.end - trim.start) * 100) < 50)) {
-                throw new Error("请填写有效的起止时间，至少保留 0.5 秒");
-            }
             const [{ Input, ALL_FORMATS, BlobSource, Output, WavOutputFormat, BufferTarget, Conversion }, blob] = await Promise.all([
                 import("mediabunny"),
-                resolveMediaUrl(node.metadata.storageKey, node.metadata.content).then(downloadRemoteMedia),
+                media instanceof Blob ? media : resolveMediaUrl(node.metadata.storageKey, node.metadata.content).then((url) => downloadRemoteMedia(url, { signal: check?.signal })),
             ]);
+            check?.signal.throwIfAborted();
             input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
             const audioTrack = await input.getPrimaryAudioTrack();
             if (!audioTrack) throw new Error("该文件没有音轨");
-            if (trim && trim.end > await audioTrack.computeDuration()) throw new Error("结束时间不能超过音频时长");
+            const duration = trim || check ? await audioTrack.computeDuration() : 0;
+            const isMp3 = trim || check ? (await audioTrack.getCodec()) === "mp3" : false;
+            if (check && (!isMp3 || (check.duration > 0 && Math.abs(check.duration - duration) <= 0.001))) return { blob, duration };
+            if (trim) {
+                const end = trim.end ?? duration;
+                if (!Number.isFinite(trim.start) || !Number.isFinite(end) || trim.start < 0 || Math.round((end - trim.start) * 100) < 50) throw new Error("请填写有效的起止时间，至少保留 0.5 秒");
+                if (end > duration) throw new Error("结束时间不能超过音频时长");
+                const rate = await audioTrack.getSampleRate();
+                trim = { start: Math.round(trim.start * rate) / rate, end: trim.end === undefined ? undefined : Math.min(duration, Math.round(trim.end * rate) / rate) };
+            }
 
+            const lead = trim && isMp3 ? Math.min(trim.start, 0.5) : 0;
             const target = new BufferTarget();
             const output = new Output({ format: new WavOutputFormat(), target });
             conversion = await Conversion.init({
-                input, output, tracks: "primary", trim,
-                audio: { process: (sample) => { if (sample.timestamp < 0 && sample.timestamp > -1e-9) sample.setTimestamp(0); return sample; } },
+                input, output, tracks: "primary", trim: trim && lead ? { ...trim, start: trim.start - lead } : trim,
+                audio: { process: (sample) => {
+                    const skip = lead ? Math.round((lead - sample.timestamp) * sample.sampleRate) : 0;
+                    if (skip >= sample.numberOfFrames) return null;
+                    if (skip > 0) sample = sample.trim(skip);
+                    if (lead || sample.timestamp < 0) sample.setTimestamp(Math.max(0, sample.timestamp - lead));
+                    return sample;
+                } },
             });
             if (!conversion.isValid) throw new Error("当前浏览器无法解码该文件的音频");
+            check?.signal.throwIfAborted();
             await conversion.execute();
 
             const file = new File([target.buffer!], `${node.title || (trim ? "音频" : "视频")} ${trim ? "截取" : "音频"}.wav`, {
                 type: "audio/wav",
             });
+            if (check) return { blob: file };
             const width = NODE_DEFAULT_SIZE[CanvasNodeType.Audio].width;
             hideLoading();
             const audioNodeId = await createAudioFileNode(file, {
@@ -2184,13 +2149,13 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             }
             return audioNodeId;
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "音频处理失败");
+            if (!check?.signal.aborted) message.error(error instanceof Error ? error.message : "音频处理失败");
         } finally {
+            check?.signal.removeEventListener("abort", onAbort);
             await conversion?.cancel().catch(console.error);
             input?.dispose();
-            extractingAudioRef.current.delete(node.id);
+            if (!check) extractingAudioRef.current.delete(node.id);
             hideLoading();
-            if (trim) setTrimmingAudio(false);
         }
     }, [createAudioFileNode, message]);
 
@@ -4950,7 +4915,14 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     onGenerateImage={generateImageFromTextNode}
                     onUpload={(node) => handleUploadRequest(node.id)}
                     onExtractAudio={(node) => void extractAudio(node)}
-                    onTrimAudio={(node) => setAudioTrimNodeId(node.id)}
+                    onTrimVideo={(node) => {
+                        containerRef.current?.querySelectorAll<HTMLVideoElement>("video").forEach((video) => video.pause());
+                        setVideoTrimNodeId(node.id);
+                    }}
+                    onTrimAudio={(node) => {
+                        containerRef.current?.querySelectorAll<HTMLAudioElement>("audio").forEach((audio) => audio.pause());
+                        setAudioTrimNodeId(node.id);
+                    }}
                     onDownload={downloadNodeImage}
                     onSaveAsset={(node) => void saveNodeAsset(node)}
                     onUploadMediaToCloud={(node) => void uploadNodeMediaToCloud(node)}
@@ -5074,88 +5046,39 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
                 <CanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} onClose={() => setInfoNodeId(null)} />
 
-                <Modal
-                    title="截取音频"
-                    open={Boolean(audioTrimNode)}
-                    centered
-                    width={360}
-                    confirmLoading={trimmingAudio}
-                    closable={!trimmingAudio}
-                    okText="确认截取"
-                    cancelText="取消"
-                    okButtonProps={{ disabled: audioTrimTooShort }}
-                    cancelButtonProps={{ disabled: trimmingAudio }}
-                    onCancel={() => {
-                        if (!trimmingAudio) setAudioTrimNodeId(null);
-                    }}
-                    onOk={async () => {
-                        if (!audioTrimNode || audioTrimTooShort) return;
+                {audioTrimNode?.metadata?.content ? (
+                    <CanvasNodeAudioTrimDialog
+                        key={`${audioTrimNode.id}:${audioTrimNode.metadata.storageKey || ""}:${audioTrimNode.metadata.content}`}
+                        src={audioTrimNode.metadata.content}
+                        storageKey={audioTrimNode.metadata.storageKey}
+                        bytes={audioTrimNode.metadata.bytes}
+                        prepare={audioExtension(audioTrimNode.metadata.mimeType) === "mp3" ? (duration, signal) => extractAudio(audioTrimNode, undefined, { duration, signal }) : undefined}
+                        onClose={() => setAudioTrimNodeId(null)}
+                        onConfirm={async (trim, source) => Boolean(await extractAudio(audioTrimNode, trim, source))}
+                    />
+                ) : null}
 
-                        audioTrimRef.current?.pause();
-                        const id = await extractAudio(audioTrimNode, {
-                            start: audioTrimStart,
-                            end: audioTrimEnd,
-                        });
-                        if (id) setAudioTrimNodeId(null);
-                    }}
-                    modalRender={(content) => <div className="select-none" data-canvas-no-zoom>{content}</div>}
-                >
-                    <div className="space-y-4 py-2">
-                        <Slider
-                            {...{ allowCross: false, pushable: 0.5 }}
-                            range={{ draggableTrack: true }}
-                            min={0}
-                            max={audioTrimDuration || 1}
-                            step={0.01}
-                            value={[audioTrimStart, audioTrimEnd]}
-                            disabled={trimmingAudio || audioTrimDuration < 0.5}
-                            ariaLabelForHandle={["截取开始时间", "截取结束时间"]}
-                            tooltip={{ formatter: (value) => `${(value ?? 0).toFixed(2)} 秒` }}
-                            onChange={(value: number | number[]) => {
-                                if (!Array.isArray(value)) return;
-                                const [start, end] = value;
-                                if (Math.round((end - start) * 100) < 50) return;
-                                audioTrimRef.current?.pause();
-                                if (audioTrimRef.current) audioTrimRef.current.currentTime = start;
-                                setAudioTrimStart(start);
-                                setAudioTrimEnd(end);
-                            }}
-                        />
-
-                        <div className="flex justify-between text-xs tabular-nums opacity-60">
-                            <span>{audioTrimStart.toFixed(2)} 秒</span>
-                            <span>选中 {(audioTrimEnd - audioTrimStart).toFixed(2)} 秒</span>
-                            <span>{audioTrimEnd.toFixed(2)} 秒</span>
-                        </div>
-
-                        <div className="flex justify-center">
-                            <Button
-                                type="text"
-                                shape="circle"
-                                aria-label={audioTrimPlaying ? "暂停" : "播放"}
-                                disabled={trimmingAudio || audioTrimTooShort}
-                                icon={audioTrimPlaying ? <Pause className="size-4" /> : <Play className="size-4" />}
-                                onClick={() => {
-                                    const audio = audioTrimRef.current;
-                                    if (!audio) return;
-
-                                    if (!audio.paused) {
-                                        audio.pause();
-                                        return;
-                                    }
-
-                                    if (audio.currentTime < audioTrimStart || audio.currentTime >= audioTrimEnd) {
-                                        audio.currentTime = audioTrimStart;
-                                    }
-
-                                    void audio.play().catch((error) => {
-                                        if (error.name !== "AbortError") message.error("音频试听失败");
-                                    });
-                                }}
-                            />
-                        </div>
-                    </div>
-                </Modal>
+                {videoTrimNode?.metadata?.content ? (
+                    <CanvasNodeVideoTrimDialog
+                        key={`${videoTrimNode.id}:${videoTrimNode.metadata.storageKey || ""}:${videoTrimNode.metadata.content}`}
+                        src={videoTrimNode.metadata.content}
+                        title={videoTrimNode.title}
+                        storageKey={videoTrimNode.metadata.storageKey}
+                        onClose={() => setVideoTrimNodeId(null)}
+                        onConfirm={async (file) => {
+                            const id = await createVideoFileNode(file, (size) => {
+                                const sourceNode = nodesRef.current.find((item) => item.id === videoTrimNode.id) || videoTrimNode;
+                                const x = sourceNode.position.x + sourceNode.width + 96;
+                                let y = sourceNode.position.y + sourceNode.height / 2 - size.height / 2;
+                                while (nodesRef.current.some((item) => item.id !== sourceNode.id && item.position.x < x + size.width && item.position.x + item.width > x && item.position.y < y + size.height && item.position.y + item.height > y)) y += size.height + 24;
+                                return { x: x + size.width / 2, y: y + size.height / 2 };
+                            });
+                            if (!id) return false;
+                            setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: videoTrimNode.id, toNodeId: id }]);
+                            return true;
+                        }}
+                    />
+                ) : null}
 
                 {cropNode?.metadata?.content ? <CanvasNodeCropDialog dataUrl={cropNode.metadata.content} open={Boolean(cropNode)} onClose={() => setCropNodeId(null)} onConfirm={(crop) => cropImageNode(cropNode!, crop)} /> : null}
 
@@ -5678,8 +5601,9 @@ function videoMetadata(video: UploadedFile): CanvasNodeMetadata {
     return { content: video.url, storageKey: video.storageKey, status: "success", naturalWidth: video.width, naturalHeight: video.height, bytes: video.bytes, mimeType: video.mimeType || "video/mp4", durationMs: video.durationMs };
 }
 
-function buildImportedVideoNode(video: UploadedFile, title: string, center: Position): CanvasNodeData {
+function buildImportedVideoNode(video: UploadedFile, title: string, position: Position | ((size: { width: number; height: number }) => Position)): CanvasNodeData {
     const size = fitNodeSize(video.width || 1280, video.height || 720, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
+    const center = typeof position === "function" ? position(size) : position;
     return {
         id: `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         type: CanvasNodeType.Video,

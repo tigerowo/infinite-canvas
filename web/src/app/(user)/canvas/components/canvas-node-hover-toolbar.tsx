@@ -25,6 +25,7 @@ type CanvasNodeHoverToolbarProps = {
     onGenerateImage: (node: CanvasNodeData) => void;
     onUpload: (node: CanvasNodeData) => void;
     onExtractAudio: (node: CanvasNodeData) => void;
+    onTrimVideo: (node: CanvasNodeData) => void;
     onTrimAudio: (node: CanvasNodeData) => void;
     onDownload: (node: CanvasNodeData) => void;
     onSaveAsset: (node: CanvasNodeData) => void;
@@ -65,6 +66,7 @@ export function CanvasNodeHoverToolbar({
     onGenerateImage,
     onUpload,
     onExtractAudio,
+    onTrimVideo,
     onTrimAudio,
     onDownload,
     onSaveAsset,
@@ -169,6 +171,12 @@ export function CanvasNodeHoverToolbar({
             label: "分离音频",
             icon: <Music2 className="size-4" />,
             onClick: () => onExtractAudio(node),
+        }, {
+            id: "trimVideo",
+            title: "截取视频",
+            label: "截取",
+            icon: <Scissors className="size-4" />,
+            onClick: () => onTrimVideo(node),
         }] : []),
         ...(hasAudio ? [{
             id: "trimAudio",

@@ -36,6 +36,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
     const scaleRef = useRef(viewport.k);
     const frameRef = useRef<number | null>(null);
     const nextViewportRef = useRef<ViewportTransform | null>(null);
+    const spaceAudioRef = useRef<Element | null>(null);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
 
@@ -52,10 +53,11 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.code !== "Space") return;
+            if (event.code !== "Space") { spaceAudioRef.current = null; return; }
             const target = event.target instanceof Element ? event.target : null;
             if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || target?.closest("[contenteditable='true']")) return;
             event.preventDefault();
+            if (!event.repeat) spaceAudioRef.current = event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ? null : containerRef.current?.querySelector("[data-audio-player]") ?? null;
             setIsSpacePressed(true);
         };
 
@@ -63,11 +65,15 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             if (event.code === "Space") {
                 const target = event.target instanceof Element ? event.target : null;
                 if (!(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || target?.closest("[contenteditable='true']"))) event.preventDefault();
+                const player = spaceAudioRef.current;
+                spaceAudioRef.current = null;
+                if (player?.matches("[data-audio-player]")) player.querySelector("button")?.click();
                 setIsSpacePressed(false);
             }
         };
 
         const handleBlur = () => {
+            spaceAudioRef.current = null;
             setIsSpacePressed(false);
             panState.current.isPanning = false;
             setIsPanning(false);
@@ -82,7 +88,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             window.removeEventListener("keyup", handleKeyUp);
             window.removeEventListener("blur", handleBlur);
         };
-    }, []);
+    }, [containerRef]);
 
     const handleWheel = (event: React.WheelEvent<HTMLDivElement> | WheelEvent) => {
         const target = event.target instanceof Element ? event.target : null;
@@ -111,6 +117,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
     };
 
     const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+        spaceAudioRef.current = null;
         const target = event.target instanceof Element ? event.target : null;
         const temporaryTool = isSpacePressed;
         const activeTool = temporaryTool ? (tool === "select" ? "pan" : "select") : tool;
