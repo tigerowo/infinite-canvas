@@ -342,17 +342,22 @@ export const useCanvasStore = create<CanvasStore>()(
                     (item) => item.id === id,
                 );
                 if (!project) return;
+                const keys = Object.keys(patch) as (keyof typeof patch)[];
+                if (keys.every((key) => patch[key] === project[key])) return;
+                const cameraOnly = keys.length === 1 && keys[0] === "viewport";
+                if (cameraOnly && patch.viewport && patch.viewport.k === project.viewport.k &&
+                    patch.viewport.x === project.viewport.x && patch.viewport.y === project.viewport.y) return;
                 const nextProject = {
                     ...project,
                     ...patch,
-                    updatedAt: new Date().toISOString(),
+                    updatedAt: cameraOnly ? project.updatedAt : new Date().toISOString(),
                 };
                 set((state) => ({
                     projects: state.projects.map((item) =>
                         item.id === id ? nextProject : item,
                     ),
                 }));
-                queueProjectSave(nextProject);
+                if (!cameraOnly) queueProjectSave(nextProject);
             },
             syncWithRemote: async (token, syncEnabled) => {
                 accountCanvasSyncEnabled = syncEnabled;

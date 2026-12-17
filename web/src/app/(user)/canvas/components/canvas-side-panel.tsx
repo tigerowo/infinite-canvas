@@ -254,6 +254,8 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes:
                                         <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
                                             {hasImage ? (
                                                 <img
+                                                    loading="lazy"
+                                                    decoding="async"
                                                     src={
                                                         previewUrlFor(
                                                             `canvas-node:${projectId}:${node.id}`,
