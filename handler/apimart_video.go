@@ -2015,7 +2015,7 @@ func apimartSizeResolution(value string) string {
 	switch {
 	case longSide >= 3500 || width*height >= 3840*2160:
 		return "4K"
-	case longSide >= 1700:
+	case longSide >= 2048:
 		return "2K"
 	case longSide >= 900:
 		return "1K"

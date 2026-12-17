@@ -803,6 +803,7 @@ export function CanvasAssistantPanel({
                         onAgentConfigChange={onAgentConfigChange}
                         onPromptChange={setPrompt}
                         onSkillSelect={selectComposerSkill}
+                        onSkillsChange={setSelectedSkills}
                         onSkillRemove={removeComposerSkill}
                         onReferenceIdsChange={(ids) => {
                             consumedReferenceNodeClickVersionRef.current = referenceNodeClick.version;
