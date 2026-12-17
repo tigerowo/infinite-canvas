@@ -1,15 +1,18 @@
 "use client";
 
-import { Check, Download, Pencil, Trash2, X } from "lucide-react";
+import { Check, Copy, Download, Pencil, Trash2, X } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { Button, Input } from "antd";
+import { App, Button, Input } from "antd";
 
 import { useCanvasStore, type CanvasProject } from "../stores/use-canvas-store";
 import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
+import { CanvasNodeType } from "../types";
 import { exportCanvasProjects } from "../utils/canvas-export";
 
 export function CanvasProjectCard({ project }: { project: CanvasProject }) {
+    const { message } = App.useApp();
     const router = useRouter();
+    const importProject = useCanvasStore((state) => state.importProject);
     const renameProject = useCanvasStore((state) => state.renameProject);
     const selectedIds = useCanvasUiStore((state) => state.selectedProjectIds);
     const editingId = useCanvasUiStore((state) => state.editingProjectId);
@@ -25,6 +28,36 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     const saveTitle = () => {
         renameProject(project.id, editingTitle);
         stopEditing();
+    };
+    const duplicate = () => {
+        const copy = structuredClone(project);
+        for (const node of copy.nodes || []) {
+            const meta = node.metadata;
+            if (!meta) continue;
+            delete meta.clientTaskId;
+            delete meta.taskBackend;
+            if (meta.status !== "loading" && meta.status !== "stopping") continue;
+            meta.status = node.type !== CanvasNodeType.Text && meta.content ? "success" : "idle";
+            delete meta.errorDetails;
+            delete meta.startedAt;
+            delete meta.progress;
+            delete meta.imageTaskId;
+            delete meta.audioTaskId;
+            delete meta.videoTaskId;
+            delete meta.videoTaskVideoId;
+        }
+        for (const session of copy.chatSessions || []) {
+            if (session.agentState) session.agentState.pendingTaskIds = [];
+            for (const item of session.messages || []) {
+                if (item.status !== "thinking" && item.status !== "running") continue;
+                item.status = "waiting";
+                delete item.activity;
+            }
+        }
+        copy.createdAt = "";
+        copy.title = `${(project.title || "未命名画布").trim() || "未命名画布"} - 副本`;
+        importProject(copy);
+        message.success("已复制画布");
     };
 
     return (
@@ -66,6 +99,7 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
                         </>
                     ) : (
                         <>
+                            <Button type="text" size="small" shape="circle" icon={<Copy className="size-4" />} onClick={duplicate} aria-label="复制画布" title="复制画布" />
                             <Button type="text" size="small" shape="circle" icon={<Download className="size-4" />} onClick={() => void exportCanvasProjects([project], project.title || "无限画布")} aria-label="导出" />
                             <Button type="text" size="small" shape="circle" icon={<Pencil className="size-4" />} onClick={() => startEditing(project.id, project.title)} aria-label="重命名" />
                             <Button type="text" size="small" shape="circle" icon={<Trash2 className="size-4" />} onClick={() => setDeleteIds([project.id])} aria-label="删除" />

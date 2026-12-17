@@ -8,6 +8,7 @@ import { FileText, Image as ImageIcon, Music2, Video, X } from "lucide-react";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { NodeGenerationInput } from "./canvas-node-generation";
+import { insertPromptChip, normalizePromptBreak, preparePromptKey, serializePromptEditor } from "./canvas-prompt-chip-input";
 
 type CanvasConfigComposerProps = {
     value: string;
@@ -54,14 +55,15 @@ export function CanvasConfigComposer({ value, inputs, children, onChange, onClos
                 return;
             }
             const input = referenceById.get(token.nodeId);
-            if (input) editor.append(createReferenceChip(input, inputs, theme, setImagePreview));
+            if (input) editor.append("\uFEFF", createReferenceChip(input, inputs, theme, setImagePreview));
         });
+        if (value.endsWith("\n")) editor.append("\uFEFF");
     }, [inputs, referenceById, theme, tokens]);
 
     const syncFromEditor = () => {
         const editor = editorRef.current;
         if (!editor) return;
-        const next = serializeEditor(editor);
+        const next = serializePromptEditor(editor);
         onChange(next);
         syncMention();
     };
@@ -96,24 +98,9 @@ export function CanvasConfigComposer({ value, inputs, children, onChange, onClos
         if (!editor) return;
         removeActiveMention();
         const chip = createReferenceChip(input, inputs, theme, setImagePreview);
-        const beforeSpace = document.createTextNode(" ");
-        const space = document.createTextNode(" ");
-        const selection = window.getSelection();
-        const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
-        if (range) {
-            range.insertNode(space);
-            range.insertNode(chip);
-            range.insertNode(beforeSpace);
-            range.setStartAfter(space);
-            range.collapse(true);
-            selection?.removeAllRanges();
-            selection?.addRange(range);
-        } else {
-            editor.append(beforeSpace, chip, space);
-            placeCaretAtEnd(editor);
-        }
+        insertPromptChip(editor, chip);
         closeMention();
-        onChange(serializeEditor(editor));
+        onChange(serializePromptEditor(editor));
     };
 
     const stopCanvasInteraction = (event: PointerEvent | MouseEvent) => event.stopPropagation();
@@ -142,9 +129,11 @@ export function CanvasConfigComposer({ value, inputs, children, onChange, onClos
                     contentEditable
                     suppressContentEditableWarning
                     className="thin-scrollbar h-64 w-full cursor-text overflow-y-auto whitespace-pre-wrap break-words px-3 py-2 text-sm leading-7 outline-none"
-                    style={{ color: theme.node.text }}
-                    onInput={() => {
-                        if (!composingRef.current) syncFromEditor();
+                    style={{ color: theme.node.text, WebkitUserModify: "read-write-plaintext-only" }}
+                    onInput={(event) => {
+                        if (composingRef.current) return;
+                        normalizePromptBreak(event.currentTarget);
+                        syncFromEditor();
                     }}
                     onPaste={(event) => {
                         const text = event.clipboardData.getData("text/plain");
@@ -171,6 +160,7 @@ export function CanvasConfigComposer({ value, inputs, children, onChange, onClos
                     }}
                     onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
                         event.stopPropagation();
+                        if (composingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                         if (mention && candidates.length) {
                             if (event.key === "ArrowDown") {
                                 event.preventDefault();
@@ -193,11 +183,7 @@ export function CanvasConfigComposer({ value, inputs, children, onChange, onClos
                                 return;
                             }
                         }
-                        if ((event.key === "Backspace" || event.key === "Delete") && deleteAdjacentReference(event.key)) {
-                            event.preventDefault();
-                            requestAnimationFrame(syncFromEditor);
-                            return;
-                        }
+                        preparePromptKey(event);
                         requestAnimationFrame(syncMention);
                     }}
                     onBlur={() => window.setTimeout(closeMention, 120)}
@@ -258,6 +244,7 @@ function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationI
     const wrapper = document.createElement("span");
     wrapper.contentEditable = "false";
     wrapper.dataset.referenceNodeId = input.nodeId;
+    wrapper.dataset.refLabel = `@[node:${input.nodeId}]`;
     wrapper.className = "mx-px inline-flex h-7 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle";
     Object.assign(wrapper.style, chipStyle(theme));
     if (input.type === "image" && input.image) {
@@ -282,36 +269,6 @@ function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationI
     return wrapper;
 }
 
-function serializeEditor(editor: HTMLElement) {
-    return serializeNodes(editor.childNodes).replace(/\uFEFF/g, "");
-}
-
-function serializeNodes(nodes: NodeListOf<ChildNode>) {
-    let result = "";
-    nodes.forEach((node) => {
-        if (node.nodeType === Node.TEXT_NODE) {
-            result += node.textContent || "";
-            return;
-        }
-        if (!(node instanceof HTMLElement)) return;
-        if (node.tagName === "BR") {
-            result += "\n";
-            return;
-        }
-        const nodeId = node.dataset.referenceNodeId;
-        if (nodeId) {
-            result += `@[node:${nodeId}]`;
-            return;
-        }
-        const content = serializeNodes(node.childNodes);
-        const isBlock = node.tagName === "DIV" || node.tagName === "P";
-        if (isBlock && result && !result.endsWith("\n")) result += "\n";
-        result += content;
-        if (isBlock && !content) result += "\n";
-    });
-    return result;
-}
-
 function removeActiveMention() {
     const selection = window.getSelection();
     if (!selection?.rangeCount) return;
@@ -321,40 +278,6 @@ function removeActiveMention() {
     if (!match) return;
     range.setStart(range.startContainer, Math.max(0, range.startOffset - (match[1] || "").length - 1));
     range.deleteContents();
-}
-
-function deleteAdjacentReference(key: string) {
-    const selection = window.getSelection();
-    if (!selection?.rangeCount || !selection.isCollapsed) return false;
-    const range = selection.getRangeAt(0);
-    const target = adjacentReferenceNode(range, key);
-    if (!target) return false;
-    const nextCaretNode = document.createTextNode("");
-    target.replaceWith(nextCaretNode);
-    range.setStart(nextCaretNode, 0);
-    range.collapse(true);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    return true;
-}
-
-function adjacentReferenceNode(range: Range, key: string) {
-    const container = range.startContainer;
-    const offset = range.startOffset;
-    const previous = key === "Backspace";
-    if (container.nodeType === Node.TEXT_NODE) {
-        const text = container.textContent || "";
-        if ((previous && offset > 0) || (!previous && offset < text.length)) return null;
-        return findReferenceSibling(container, previous);
-    }
-    const children = Array.from(container.childNodes);
-    return findReferenceSibling(children[previous ? offset - 1 : offset] || container, previous, true);
-}
-
-function findReferenceSibling(node: Node, previous: boolean, includeSelf = false): HTMLElement | null {
-    let current: Node | null = includeSelf ? node : previous ? node.previousSibling : node.nextSibling;
-    while (current && current.nodeType === Node.TEXT_NODE && !(current.textContent || "").trim()) current = previous ? current.previousSibling : current.nextSibling;
-    return current instanceof HTMLElement && current.dataset.referenceNodeId ? current : null;
 }
 
 function textBeforeCaret() {
@@ -370,15 +293,6 @@ function textBeforeCaret() {
 function closestEditor(node: Node) {
     const element = node instanceof Element ? node : node.parentElement;
     return element?.closest("[contenteditable='true']") || null;
-}
-
-function placeCaretAtEnd(element: HTMLElement) {
-    const range = document.createRange();
-    range.selectNodeContents(element);
-    range.collapse(false);
-    const selection = window.getSelection();
-    selection?.removeAllRanges();
-    selection?.addRange(range);
 }
 
 function parseComposerTokens(value: string): Token[] {

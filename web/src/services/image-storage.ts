@@ -305,7 +305,7 @@ export function canUseGlobalStorage(config: StorageConfig) {
     return config.mode === "server_sqlite_s3" && Boolean(user && user.role !== "guest" && (user.role === "admin" || config.allowUserGlobalProvider));
 }
 
-function isLocalNetworkHost(hostname: string) {
+export function isLocalNetworkHost(hostname: string) {
     const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
     if (
         host === "localhost" ||

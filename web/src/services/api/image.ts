@@ -8,9 +8,10 @@ import { aspectOptions } from "@/components/image-settings-panel";
 import { isMimoChannel, mimoModels } from "@/lib/mimo-tts";
 import { isMiniMaxOfficialBaseUrl, miniMaxImageModels, modelChannelAttributionHeaders, modelChannelDefaultBaseUrls } from "@/lib/model-channel";
 import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig, normalizeGeminiBaseUrl } from "@/lib/gemini";
-import { autoSyncImage, imageToDataUrl, resolveImageUrl, type UploadedImage } from "@/services/image-storage";
+import { autoSyncImage, imageToDataUrl, isLocalNetworkHost, resolveImageUrl, type UploadedImage } from "@/services/image-storage";
 import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, directAIProviderForConfig, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
+import { getStorageObjectInfo } from "./storage";
 import { fetchAutoDLWorkflows } from "./autodl";
 import { tokenDanceRecoveryMessage } from "./protocols/tokendance";
 import type { ReferenceImage } from "@/types/image";
@@ -866,8 +867,7 @@ async function requestImageEditSingle(config: AiConfig, prompt: string, referenc
         formData.set("stream", "true");
         formData.set("partial_images", String(params.streamPartialImages));
     }
-    const files = await Promise.all(references.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
-    files.forEach((file) => formData.append(files.length > 1 ? "image[]" : "image", file));
+    await appendImageEditReferences(formData, config, references);
 
     const directProvider = !usesAccountProxy(config) ? directAIProviderForConfig(config) : null;
     if (directProvider) {
@@ -1057,7 +1057,8 @@ async function requestImages(config: AiConfig & { seedIndex?: number; seedCount?
         const body = await createMiniMaxImageBody(config, prompt, references, params, metaso);
         return requestImageGenerationSingle(config, prompt, params, { endpoint, body, metaso });
     }
-    const inputImageDataUrls = !ucloud && !miniMax && references.length ? await Promise.all(references.map((image) => imageToDataUrl(image))) : [];
+    const apimartEdit = config.apiMode !== "chat" && config.apiMode !== "responses" && channelProtocolForConfig(config) === "apimart";
+    const inputImageDataUrls = !ucloud && !miniMax && references.length && !apimartEdit ? await Promise.all(references.map((image) => imageToDataUrl(image))) : [];
     const useConcurrentSingleRequests = ucloud || miniMax || isGeminiConfig(config) || config.apiMode === "responses" || config.apiMode === "chat" || config.codexCli || config.streamImages || isZhipuImageModel(config.model);
     if (params.n > 1 && useConcurrentSingleRequests) {
         const results = await Promise.allSettled(Array.from({ length: params.n }, () => requestImages({ ...config, count: "1" }, prompt, references, signal)));
@@ -1282,8 +1283,12 @@ async function createCanvasImageTaskRequest(config: AiConfig & { seedIndex?: num
         }
         if (params.size) formData.set("size", params.size);
         if (config.imageOutputFormat) formData.set("output_format", config.imageOutputFormat);
-        const files = await Promise.all(references.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
-        files.forEach((file) => formData.append(files.length > 1 ? "image[]" : "image", file));
+        const image = await appendImageEditReferences(formData, config, references);
+        if (image) {
+            const request: Record<string, unknown> = Object.fromEntries([...formData].filter(([key]) => !key.startsWith("_canvas_")));
+            applyImageGenerationOptions(request, config, params);
+            return { method: "POST", headers: jsonHeaders, body: JSON.stringify({ endpoint: "/images/edits", ...meta, request: { ...request, image } }) };
+        }
         return { method: "POST", headers: tokenHeaders, body: formData };
     }
     if (isAgnesImageModel(config.model)) {
@@ -1607,12 +1612,44 @@ function applyAgnesImageSize(
     body.ratio = normalizeAgnesImage21Ratio(config.size);
 }
 
-function publicHttpUrl(value?: string) {
+async function appendImageEditReferences(form: FormData, config: AiConfig, references: ReferenceImage[]) {
+    const apimart = channelProtocolForConfig(config) === "apimart";
+    const items = await Promise.all(references.map(async (image) => {
+        if (apimart) {
+            if (image.dataUrl?.startsWith("server:")) image = { ...image, storageKey: image.storageKey || image.dataUrl, dataUrl: "" };
+            let url = publicHttpUrl(image.url, true) || publicHttpUrl(image.dataUrl, true);
+            if (!url && image.storageKey?.startsWith("server:") && !image.storageKey.startsWith("server:webdav:")) {
+                const info = await getStorageObjectInfo(image.storageKey.slice("server:".length)).catch(() => null);
+                if (info && !info.direct) url = publicHttpUrl(info.publicUrl, true);
+            }
+            if (url) return url;
+        }
+        const dataUrl = await imageToDataUrl(image);
+        if (apimart && !dataUrl) throw new ImageRequestError("读取参考图失败");
+        return { file: dataUrlToFile({ ...image, dataUrl }), dataUrl };
+    }));
+    if (form.has("_canvas_endpoint") && items.some((item) => typeof item === "string") && items.some((item) => typeof item !== "string")) {
+        return items.map((item) => {
+            if (typeof item === "string") return { url: item };
+            const raw = (item.dataUrl.split(",", 2)[1] || "").replace(/\s+/g, "");
+            return { url: `data:${imageMime(item.file.type) || "image/png"};base64,${raw.padEnd(Math.ceil(raw.length / 4) * 4, "=")}` };
+        });
+    }
+    items.forEach((item) => form.append(items.length > 1 ? "image[]" : "image", typeof item === "string" ? item : item.file));
+}
+
+function publicHttpUrl(value?: string, apimart = false) {
     if (!value || value.startsWith("blob:") || value.startsWith("data:")) return "";
     try {
         const url = new URL(value, typeof window === "undefined" ? undefined : window.location.origin);
         if (!["http:", "https:"].includes(url.protocol)) return "";
         if (["localhost", "127.0.0.1", "::1"].includes(url.hostname)) return "";
+        if (apimart) {
+            const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+            if (!/^https?:\/\//i.test(value.trim()) || url.username || url.password || isLocalNetworkHost(host)) return "";
+            if (!/[.:]/.test(host) || host.endsWith(".internal") || /^0\.\d+\.\d+\.\d+$/.test(host) || host === "::" || host.startsWith("::ffff:")) return "";
+            if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(host)) return "";
+        }
         return url.href;
     } catch {
         return "";
