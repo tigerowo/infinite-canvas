@@ -911,7 +911,7 @@ func normalizeKIESizeResolution(value string) string {
 	switch {
 	case longSide >= 3500:
 		return "4K"
-	case longSide >= 1700:
+	case longSide >= 2048:
 		return "2K"
 	case longSide >= 900:
 		return "1K"

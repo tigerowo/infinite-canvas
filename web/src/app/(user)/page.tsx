@@ -119,6 +119,7 @@ export default function IndexPage() {
     );
     const [prompt, setPrompt] = useState("");
     const [pendingAssets, setPendingAssets] = useState<PendingAgentAsset[]>([]);
+    const addedAssets = useRef<PendingAgentAsset[]>([]);
     const [selectedSkills, setSelectedSkills] = useState<CanvasAgentSkillSelection[]>([]);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [submitting, setSubmitting] = useState(false);
@@ -146,8 +147,9 @@ export default function IndexPage() {
 
     const addPendingAsset = (payload: InsertAssetPayload) => {
         const asset = toPendingAgentAsset(payload, canvasResourceLabel(payload.kind, pendingAssetCountsRef.current[payload.kind]++));
+        addedAssets.current.push(asset);
         setPendingAssets((current) => [...current, asset]);
-        setPrompt((current) => `${current}${current.endsWith(" ") ? "" : " "}${asset.reference.label} `);
+        setPrompt((current) => `${current}${asset.reference.label} `);
     };
 
     const uploadFile = async (file: File) => {
@@ -212,8 +214,9 @@ export default function IndexPage() {
                             agentConfig={agentConfig}
                             onAgentConfigChange={(patch) => setAgentConfig((current) => ({ ...current, ...patch }))}
                             onPromptChange={setPrompt}
-                            onReferenceIdsChange={(ids) => setPendingAssets((current) => current.filter((asset) => ids.includes(asset.nodeId)))}
+                            onReferenceIdsChange={(ids) => setPendingAssets(addedAssets.current.filter((asset) => ids.includes(asset.nodeId)))}
                             onSkillSelect={selectSkill}
+                            onSkillsChange={setSelectedSkills}
                             onSkillRemove={(id, source) => setSelectedSkills((current) => current.filter((skill) => skill.id !== id || skill.source !== source))}
                             onSubmit={submit}
                             onOpenUpload={() => uploadInputRef.current?.click()}
