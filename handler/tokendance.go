@@ -355,7 +355,7 @@ func tokenDanceKlingImageBody(payload map[string]any, modelName string, protocol
 		if len(contents) > 1 {
 			settings["skill"] = "ecommerce"
 		}
-		if longSide >= 1700 || !hasSize && (quality == "2K" || quality == "4K") {
+		if longSide >= 2048 || !hasSize && (quality == "2K" || quality == "4K") {
 			settings["resolution"] = "2k"
 		}
 	} else {

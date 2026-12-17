@@ -31,6 +31,7 @@ export type CanvasAssistantComposerProps = {
     onPromptChange: (prompt: string) => void;
     onReferenceIdsChange: (ids: string[]) => void;
     onSkillSelect?: (skill: CanvasAgentSkillSelection) => void;
+    onSkillsChange?: (skills: CanvasAgentSkillSelection[]) => void;
     onSkillRemove?: (id: string, source: CanvasAgentSkillSelection["source"]) => void;
     onSubmit: (prompt?: string, referenceIds?: string[]) => void | Promise<void>;
     onStop?: () => void;
@@ -55,6 +56,7 @@ export function CanvasAssistantComposer({
     onPromptChange,
     onReferenceIdsChange,
     onSkillSelect,
+    onSkillsChange,
     onSkillRemove,
     onSubmit,
     onStop,
@@ -96,7 +98,7 @@ export function CanvasAssistantComposer({
                     references={promptReferences}
                     pendingReferences={pendingReferences}
                     skills={selectedSkills}
-                    onSkillRemove={onSkillRemove}
+                    onSkillsChange={onSkillsChange}
                     onChange={onPromptChange}
                     onReferenceIdsChange={onReferenceIdsChange}
                     onPasteImage={onPasteImage}

@@ -32,11 +32,15 @@ export type CameraControlOptions = {
     aperture: number;
 };
 
+export type VideoRange = { start: number; end: number; label: string; offset: number };
+
 export type CanvasNodeMetadata = {
     content?: string;
     groupId?: string;
     composerContent?: string;
     prompt?: string;
+    videoEdit?: { content?: string; storageKey?: string };
+    videoRanges?: VideoRange[];
     excludeUpstreamText?: boolean;
     status?: CanvasNodeStatus;
     errorDetails?: string;
