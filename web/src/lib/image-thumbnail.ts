@@ -11,12 +11,16 @@ type ImageSourceChoice = {
     devicePixelRatio?: number;
 };
 
-export function pickImageSource({ previewUrl, originalUrl, naturalWidth, naturalHeight, renderedWidth, renderedHeight, scale, devicePixelRatio = globalThis.devicePixelRatio || 1 }: ImageSourceChoice) {
-    if (!previewUrl) return originalUrl;
+export function needsOriginalImage({ naturalWidth, naturalHeight, renderedWidth, renderedHeight, scale, devicePixelRatio = globalThis.devicePixelRatio || 1 }: Omit<ImageSourceChoice, "previewUrl" | "originalUrl">) {
+    if (!naturalWidth || !naturalHeight) return true;
     const naturalLongEdge = Math.max(naturalWidth || 0, naturalHeight || 0);
     const previewLongEdge = naturalLongEdge > 0 ? Math.min(CANVAS_IMAGE_PREVIEW_MAX_EDGE, naturalLongEdge) : CANVAS_IMAGE_PREVIEW_MAX_EDGE;
     const requiredLongEdge = Math.max(renderedWidth, renderedHeight) * scale * devicePixelRatio;
-    return requiredLongEdge > previewLongEdge ? originalUrl : previewUrl;
+    return requiredLongEdge > previewLongEdge || naturalLongEdge <= CANVAS_IMAGE_PREVIEW_MAX_EDGE;
+}
+
+export function pickImageSource(choice: ImageSourceChoice) {
+    return choice.previewUrl && !needsOriginalImage(choice) ? choice.previewUrl : choice.originalUrl;
 }
 
 export async function createImageThumbnail(blob: Blob) {

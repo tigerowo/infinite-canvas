@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import dynamic from "next/dynamic";
 import { useParams } from "next/navigation";
@@ -8,9 +8,9 @@ import { Tooltip } from "antd";
 import { ChevronRight, Image as ImageIcon, Maximize2, Music2, Pause, Play, RefreshCw, Star, Video } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { pickImageSource } from "@/lib/image-thumbnail";
+import { needsOriginalImage } from "@/lib/image-thumbnail";
 import { formatBytes, formatDuration } from "@/lib/image-utils";
-import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
+import { useViewportImage } from "../utils/use-viewport-image";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
 import { AudioWaveformCanvas, useAudioWaveform } from "./canvas-audio-waveform";
@@ -873,19 +873,14 @@ function ImageContent({
     const storageKey = node.metadata?.storageKey;
     const previewKey = `canvas-node:${projectId}:${node.id}`;
     const previewSource = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${storageKey || content}`;
-    const hasNaturalSize = Boolean(node.metadata?.naturalWidth && node.metadata?.naturalHeight);
-
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision, getImagePreviewRevision);
-
-    const imageSource = pickImageSource({
-        previewUrl: hasNaturalSize ? previewUrlFor(previewKey, previewSource) : undefined,
-        originalUrl: content,
+    const needsOriginal = needsOriginalImage({
         naturalWidth: node.metadata?.naturalWidth,
         naturalHeight: node.metadata?.naturalHeight,
         renderedWidth: node.width,
         renderedHeight: node.height,
         scale,
     });
+    const imageSource = useViewportImage(previewKey, previewSource, media ? "" : content, storageKey, needsOriginal);
 
     return (
         <BatchFrame batchCount={isBatchRoot ? batchCount : 0} batchExpanded={batchExpanded} batchOpening={batchOpening} batchRecovering={batchRecovering} onToggleBatch={onToggleBatch}>
