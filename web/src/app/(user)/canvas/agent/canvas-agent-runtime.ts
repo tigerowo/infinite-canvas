@@ -1,3 +1,5 @@
+import { SCREENWRITING_SKILL } from "./skills/screenwriting";
+import { screenwritingRead } from "./screenwriting";
 import {
     CANVAS_AGENT_JSON_FALLBACK_SIGNAL,
     canvasAgentSystemPrompt,
@@ -54,6 +56,7 @@ export type RunCanvasAgentInput = {
     skillsSelected?: boolean;
     activeSkillContents?: Array<{ id: string; source: "system" | "user"; name: string; content: string; hasFiles?: boolean }>;
     enableVideoAnalysis?: boolean;
+    screenwriting?: boolean;
     contextCheckpoint?: string;
     preferredJsonMode?: CanvasAgentJsonFallbackMode;
     getContext: (state: CanvasAgentState) => CanvasAgentContext;
@@ -110,6 +113,8 @@ export async function runCanvasAgent(input: RunCanvasAgentInput): Promise<RunCan
     let agentTools = skillFileToolAvailable ? [...CANVAS_AGENT_TOOLS, CANVAS_AGENT_SKILL_FILE_TOOL] : CANVAS_AGENT_TOOLS;
     if (input.enableVideoAnalysis) agentTools = [...agentTools, CANVAS_AGENT_VIDEO_TOOL];
 
+    if (input.screenwriting) agentTools = agentTools.filter((tool) => screenwritingRead(tool.function.name));
+
     const emitCheckpoint = () => input.onCheckpoint?.({
         state,
         protocolMessages: persistCanvasAgentProtocolMessages(protocolMessages),
@@ -154,7 +159,7 @@ export async function runCanvasAgent(input: RunCanvasAgentInput): Promise<RunCan
         input.onEvent?.({ status: "thinking", label: step ? "正在根据画布结果继续" : "" });
         const context = input.getContext(state);
         const canvasContext = serializeCanvasAgentContext(context);
-        const buildPrompt = () => buildCanvasAgentSkillPrompt(state.phase, input.userText, context, activeSkillContents, contextCheckpoint, skillFileToolAvailable, false)
+        const buildPrompt = () => input.screenwriting ? SCREENWRITING_SKILL + "\n" + (activeSkillContents || "") + "\n" + (contextCheckpoint || "") : buildCanvasAgentSkillPrompt(state.phase, input.userText, context, activeSkillContents, contextCheckpoint, skillFileToolAvailable, false)
             + (input.enableVideoAnalysis
                 ? "\n\n用户要求看懂视频画面时，对引用的真实节点调用 analyze_video。"
                     + "已有 Skill 可以传真实节点 ID。只把视频用于生成参考时使用原有生成工具。"
@@ -224,6 +229,10 @@ export async function runCanvasAgent(input: RunCanvasAgentInput): Promise<RunCan
             } catch (error) {
                 actionError = error instanceof Error ? error.message : "工具参数无效";
             }
+        }
+        // Validate the complete batch, including JSON fallback actions, before any tool can run.
+        if (input.screenwriting && [...nativeActions, ...parsedJson.actions].some((action) => !screenwritingRead(action.name))) {
+            actionError = "编剧模式仅允许读取和讨论，请通过 present_choices 提问或交稿";
         }
         if (!actionError && expectedAction && !nativeActions.length && !parsedJson.actions.length) {
             actionError = "本轮必须返回可执行的画布工具指令";
@@ -321,6 +330,12 @@ export async function runCanvasAgent(input: RunCanvasAgentInput): Promise<RunCan
             ];
         }
         emitCheckpoint();
+        const choice = results.items.find(({ action, result }) => action.name === "present_choices" && result.ok);
+        if (choice && input.screenwriting) {
+            const proposal = choice.action.arguments.proposal;
+            const reply = typeof proposal === "string" && proposal ? proposal : (parsedJson.parsed ? parsedJson.reply : turn.content).trim();
+            return { reply, state, protocolMessages: persistCanvasAgentProtocolMessages(protocolMessages), contextCheckpoint, jsonFallbackMode: usedJsonFallbackMode };
+        }
     }
 
     const reply = "本轮已达到安全操作步数上限，当前已完成的节点和任务都已保存。你可以让我继续下一步。";

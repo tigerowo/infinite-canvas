@@ -100,12 +100,13 @@ export const CANVAS_AGENT_VIDEO_TOOL = defineTool(
 );
 
 export const CANVAS_AGENT_TOOLS: CanvasAgentToolDefinition[] = [
-    defineTool("present_choices", "只在下一步确实需要用户做选择时调用。一次提交一道或多道单选题。", {
+    defineTool("present_choices", "只在下一步确实需要用户做选择时调用。一次提交一道或多道单选题。编剧模式交稿时使用空 questions 和完整 proposal。", {
+        proposal: STRING,
         questions: {
             type: "array",
             items: {
                 type: "object",
-                properties: { question: STRING, options: { type: "array", items: STRING } },
+                properties: { header: STRING, question: STRING, options: { type: "array", items: STRING }, descriptions: { type: "array", items: STRING }, recommendedIndex: { type: "integer", minimum: 0 } },
                 required: ["question", "options"],
                 additionalProperties: false,
             },
@@ -207,9 +208,20 @@ export function normalizeCanvasAgentAction(name: unknown, args: unknown, id = na
             if (!isRecord(item) || typeof item.question !== "string" || !Array.isArray(item.options)) return [];
             const question = item.question.trim();
             const options = [...new Set<string>(item.options.map((option: unknown) => typeof option === "string" ? option.trim() : "").filter(Boolean))];
-            return question && options.length >= 2 ? [{ question, options }] : [];
+            if (!question || options.length < 2) return [];
+            const header = typeof item.header === "string" ? item.header.trim() : undefined;
+            const labels = item.options.map((option: unknown) => typeof option === "string" ? option.trim() : "");
+            const descriptions = item.descriptions;
+            const recommendedIndex = typeof item.recommendedIndex === "number" ? options.indexOf(labels[item.recommendedIndex]) : -1;
+            return [{
+                question, options,
+                ...(header ? { header } : {}),
+                ...(Array.isArray(descriptions) ? { descriptions: options.map(option => String(descriptions[labels.indexOf(option)] || "")) } : {}),
+                ...(recommendedIndex >= 0 ? { recommendedIndex } : {}),
+            }];
         });
-        return { id, name, arguments: { questions } };
+        const proposal = isRecord(args) && typeof args.proposal === "string" ? args.proposal.trim() : "";
+        return { id, name, arguments: { questions, ...(proposal ? { proposal } : {}) } };
     }
     if (args !== undefined && !isRecord(args)) throw new Error(name + " 的 arguments 必须是对象");
     const input = isRecord(args) ? args : {};

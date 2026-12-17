@@ -265,6 +265,9 @@ export type CanvasAgentProtocolMessage =
 export type CanvasAssistantMessageStatus = "thinking" | "running" | "waiting" | "success" | "error";
 
 export type CanvasAssistantQuestion = {
+    header?: string;
+    descriptions?: string[];
+    recommendedIndex?: number;
     question: string;
     options: string[];
 };
@@ -274,6 +277,7 @@ export type CanvasAssistantMessage = {
     role: "user" | "assistant";
     text: string;
     questions?: CanvasAssistantQuestion[];
+    scriptReview?: boolean;
     status?: CanvasAssistantMessageStatus;
     activity?: string;
     reasoning?: string;
