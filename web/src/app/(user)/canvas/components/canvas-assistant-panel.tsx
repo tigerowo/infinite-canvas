@@ -45,6 +45,8 @@ import { useAgentSkillStore } from "@/stores/use-agent-skill-store";
 import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore } from "@/stores/use-user-store";
+import { videoPermission } from "../agent/screenwriting";
+import { AssistantChoiceCard } from "./agent-plan-cards";
 import { createCanvasAgentState, runCanvasAgent } from "../agent/canvas-agent-runtime";
 import { useCodexAgent } from "../agent/use-codex-agent";
 import type { CanvasAgentContext } from "../agent/canvas-agent-context";
@@ -158,6 +160,8 @@ export function CanvasAssistantPanel({
     const [replyPreview, setReplyPreview] = useState<{ id: string; text: string } | null>(null);
     const [checkedChatIds, setCheckedChatIds] = useState<string[]>([]);
     const [deleteChatIds, setDeleteChatIds] = useState<string[]>([]);
+    const [screenwriting, setScreenwriting] = useState(false);
+    const [videoApproval, setVideoApproval] = useState<"each" | "turn" | "auto">("each");
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [closing, setClosing] = useState(false);
     const [resizing, setResizing] = useState(false);
@@ -317,7 +321,7 @@ export function CanvasAssistantPanel({
         const node = nodes.find((item) => item.id === nodeId);
         let confirmed: boolean;
         if (provider === "codex") {
-            confirmed = await confirmCodex(
+            confirmed = await confirmAction(
                 `删除「${node?.title || "未命名节点"}」？`,
                 <div className="text-xs opacity-55">相关连线和任务记录将按现有逻辑清理</div>,
                 signal, "确认删除", "取消", true,
@@ -337,7 +341,7 @@ export function CanvasAssistantPanel({
         return confirmed ? onExecuteAction(action, messageReferenceNodeIds) : { ok: false, code: "delete_cancelled", message: "用户取消删除，原节点已保留" };
     };
 
-    const confirmCodex = (title: string, content: ReactNode, signal: AbortSignal, okText = "允许一次", cancelText = "拒绝", danger = false) => new Promise<boolean>((resolve) => {
+    const confirmAction = (title: string, content: ReactNode, signal: AbortSignal, okText = "允许一次", cancelText = "拒绝", danger = false) => new Promise<boolean>((resolve) => {
         const finish = (allowed: boolean) => { signal.removeEventListener("abort", cancel); setCodexConfirmations((current) => current.filter((item) => item !== confirmation)); resolve(allowed); };
         const cancel = () => finish(false);
         const confirmation = { id: nanoid(), title, content, actions: [{ label: cancelText, onClick: cancel }, { label: okText, danger, onClick: () => finish(true) }] };
@@ -368,7 +372,7 @@ export function CanvasAssistantPanel({
             return video;
         },
         executeTool: async (action, signal) => {
-            if (action.name === "arrange_nodes" && !(await confirmCodex("允许 Codex 整理画布？", <pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(action.arguments, null, 2)}</pre>, signal))) return { ok: false, code: "action_not_requested", message: "未允许整理画布" };
+            if (action.name === "arrange_nodes" && !(await confirmAction("允许 Codex 整理画布？", <pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(action.arguments, null, 2)}</pre>, signal))) return { ok: false, code: "action_not_requested", message: "未允许整理画布" };
             return executeCanvasTool(action, [], [], "codex", signal);
         },
         onApproval: async ({ method, params }, signal) => {
@@ -380,7 +384,7 @@ export function CanvasAssistantPanel({
             const questions = method === "item/tool/requestUserInput"
                 ? params.questions as Array<{ id: string; question: string; options?: Array<{ label: string; description?: string }> }> : null;
             const answers: Record<string, { answers: string[] }> = {};
-            const accepted = await confirmCodex(
+            const accepted = await confirmAction(
                 questions ? "Codex 需要补充信息" : "Codex 请求授权",
                 questions ? <div className="space-y-3">{questions.map((question) => <div key={question.id}>
                     <div className="mb-1 text-sm">{question.question}</div>
@@ -435,7 +439,7 @@ export function CanvasAssistantPanel({
         </>
     ) : undefined;
 
-    const sendMessage = async (text: string, savedReferences?: CanvasAssistantReference[], skillOverride?: CanvasAgentSkillSelection[] | null, showSelectedSkills = skillOverride === undefined && selectedSkills.length > 0) => {
+    const sendMessage = async (text: string, savedReferences?: CanvasAssistantReference[], skillOverride?: CanvasAgentSkillSelection[] | null, showSelectedSkills = skillOverride === undefined && selectedSkills.length > 0, writing = mode === "api" && screenwriting) => {
         if (abortRef.current) return;
         if (mode === "codex" && codex.status !== "ready") { setView("connect"); appMessage.info("请先连接本地 Codex 服务"); return; }
         const session = activeSession || createSession(mode);
@@ -474,6 +478,8 @@ export function CanvasAssistantPanel({
         const userMessage: CanvasAssistantMessage = { id: nanoid(), role: "user", text, references, skills: activeSkills, skillsSelected: showSelectedSkills, status: "success" };
         const assistantId = nanoid();
         let reasoning = "";
+        let scriptReview = false;
+        const approveVideo = videoPermission(videoApproval);
         let questions: CanvasAssistantQuestion[] | undefined;
         followMessagesRef.current = true;
         appendMessage(session.id, userMessage);
@@ -530,6 +536,7 @@ export function CanvasAssistantPanel({
             }) : runCanvasAgent;
             const result = await run({
                 config: requestConfig,
+                screenwriting: writing,
                 initialState: session.agentState,
                 protocolMessages: session.protocolMessages,
                 userText: text,
@@ -544,9 +551,21 @@ export function CanvasAssistantPanel({
                     if (action.name === "present_choices") {
                         signal.throwIfAborted();
                         const next = action.arguments.questions as CanvasAssistantQuestion[];
-                        if (!next.length) return { ok: false, code: "invalid_choices", message: "每道题至少需要两个选项" };
+                        scriptReview = writing && !next.length && !!action.arguments.proposal;
+                        if (!next.length && !scriptReview) return { ok: false, code: "invalid_choices", message: "每道题至少需要两个选项" };
                         questions = next;
                         return { ok: true };
+                    }
+                    if (mode === "api" && action.name === "generate_video" && agentConfig.autoGenerateMedia) {
+                        const ask = () => confirmAction(videoApproval === "each" ? "确认生成这条视频？" : "允许本轮生成视频？",
+                            <div className="whitespace-pre-wrap break-words">视频生成可能产生费用。{String(action.arguments.prompt || "")}</div>,
+                            signal, "确认", "取消");
+                        const approved = await approveVideo(ask);
+                        signal.throwIfAborted();
+                        if (!approved) {
+                            controller.abort();
+                            return { ok: false, code: "video_cancelled", message: "用户取消了视频生成" };
+                        }
                     }
                     if (mode !== "api" || action.name !== "analyze_video") {
                         return executeCanvasTool(action, messageReferenceNodeIds, activeSkills, mode, signal);
@@ -619,6 +638,7 @@ export function CanvasAssistantPanel({
                         ...message,
                         text: controller.signal.aborted ? message.text : result.reply,
                         questions: controller.signal.aborted ? undefined : questions,
+                        scriptReview: !controller.signal.aborted && scriptReview,
                         status: "success",
                         activity: undefined,
                     } : message,
@@ -768,7 +788,10 @@ export function CanvasAssistantPanel({
                             onDelete={(id) => setDeleteChatIds([id])}
                         />
                     ) : messages.length ? (
-                        <AssistantMessages messages={displayedMessages} nodeById={nodeById} onFocusNode={onFocusNode} onRetry={retryMessage} onSubmitChoice={!isRunning ? submit : undefined} />
+                        <AssistantMessages messages={displayedMessages} nodeById={nodeById} onFocusNode={onFocusNode} onRetry={retryMessage} screenwriting={mode === "api" && screenwriting} onSubmitChoice={!isRunning ? async (text, start) => {
+                            if (start) setScreenwriting(false);
+                            await sendMessage(text, resolveReferences(composerReferenceIds), undefined, undefined, mode === "api" && screenwriting && !start);
+                        } : undefined} />
                     ) : (
                         <div className="flex h-full flex-col items-center justify-center px-8 text-center">
                             <div className="grid size-12 place-items-center rounded-2xl" style={{ background: theme.node.fill }}>
@@ -780,17 +803,19 @@ export function CanvasAssistantPanel({
                     )}
                 </div>
 
-                {(mode === "api" ? pendingDelete : codexConfirmations.length) ? (
+                {(pendingDelete || codexConfirmations.length) ? (
                     <div className="thin-scrollbar max-h-[50%] shrink-0 space-y-2 overflow-y-auto pb-2">
                         {mode === "api" && pendingDelete ? <AssistantPanelCard title={`删除「${pendingDelete.title}」？`} actions={[
                             { label: "取消", onClick: () => settleDeleteConfirmation(false) },
                             { label: "确认删除", danger: true, onClick: () => settleDeleteConfirmation(true) },
                         ]}><div className="text-xs opacity-55">相关连线和任务记录将按现有逻辑清理</div></AssistantPanelCard> : null}
-                        {mode === "codex" ? codexConfirmations.map((confirmation) => <AssistantPanelCard key={confirmation.id} title={confirmation.title} actions={confirmation.actions}>{confirmation.content}</AssistantPanelCard>) : null}
+                        {codexConfirmations.map((confirmation) => <AssistantPanelCard key={confirmation.id} title={confirmation.title} actions={confirmation.actions}>{confirmation.content}</AssistantPanelCard>)}
                     </div>
                 ) : null}
                 {view === "chat" && !showCodexConnection ? (
                     <CanvasAssistantComposer
+                        screenwriting={mode === "api" && screenwriting}
+                        onScreenwritingChange={mode === "api" ? setScreenwriting : undefined}
                         prompt={prompt}
                         isRunning={isRunning}
                         codexControls={codexControls}
@@ -827,6 +852,12 @@ export function CanvasAssistantPanel({
                     onCancel={() => setSettingsOpen(false)}
                     footer={<Button type="primary" onClick={() => setSettingsOpen(false)}>完成</Button>}
                 >
+                    {mode === "api" && <div className="space-y-2 py-2">
+                        <p>视频生成前确认</p>
+                        <Segmented disabled={isRunning} value={videoApproval} onChange={setVideoApproval}
+                            options={[{ label: "每次确认", value: "each" }, { label: "本轮授权", value: "turn" }, { label: "完全自动", value: "auto" }]} />
+                        <p className="text-xs opacity-70">本轮授权仅限本次消息。完全自动会直接提交视频，可能产生费用。</p>
+                    </div>}
                     {mode !== "codex" ? <div className="flex items-center justify-between gap-6 py-2">
                         <div className="min-w-0">
                             <div className="text-sm font-medium">文本接口</div>
@@ -848,9 +879,9 @@ export function CanvasAssistantPanel({
                     <div className="flex items-center justify-between gap-6 py-2">
                         <div className="min-w-0">
                             <div className="text-sm font-medium">自动生成图片/视频/音频</div>
-                            <div className="mt-1 text-xs leading-5 opacity-55">开启后，Agent 可直接提交图片/视频/音频生成，无需再次确认</div>
+                            <div className="mt-1 text-xs leading-5 opacity-55">开启后可提交生成任务，内置 Agent 的视频还会遵循上方的确认方式</div>
                         </div>
-                        <Switch checked={agentConfig.autoGenerateMedia} onChange={(autoGenerateMedia) => onAgentConfigChange({ autoGenerateMedia })} />
+                        <Switch disabled={isRunning} checked={agentConfig.autoGenerateMedia} onChange={(autoGenerateMedia) => onAgentConfigChange({ autoGenerateMedia })} />
                     </div>
                 </Modal>
 
@@ -939,43 +970,7 @@ function getAssistantCanvasNode(node: ExtraProps["node"], text: string, nodeById
     return node?.position?.start.line === node?.position?.end.line ? nodeById.get(text.trim()) : undefined;
 }
 
-function AssistantChoiceCard({ questions, onSubmit }: { questions: CanvasAssistantQuestion[]; onSubmit: (text: string) => Promise<void> }) {
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const [questionIndex, setQuestionIndex] = useState(0);
-    const [answers, setAnswers] = useState<Record<number, number>>({});
-    const { question, options } = questions[questionIndex];
-    const allAnswered = questions.every((_, index) => answers[index] !== undefined);
-
-    return (
-        <form className="my-2 grid w-full gap-1 rounded-2xl border p-2.5 text-sm" style={{ background: theme.node.panel, borderColor: theme.node.stroke, "--choice-hover": theme.toolbar.itemHover, "--choice-active": theme.toolbar.activeBg, "--choice-number-bg": theme.node.text, "--choice-number-text": theme.node.panel } as CSSProperties}
-            onSubmit={(event) => {
-                event.preventDefault();
-                if (allAnswered) void onSubmit(questions.map((group, index) => group.options[answers[index]]).join("\n"));
-            }}
-        >
-            <div className="mb-1 flex items-start justify-between gap-2 px-2">
-                <span className="min-w-0 break-words font-medium">{question}</span>
-                {questions.length > 1 ? (
-                    <div className="flex shrink-0 items-center gap-1 text-xs">
-                        <button type="button" aria-label="上一题" disabled={questionIndex === 0} className="cursor-pointer disabled:cursor-default disabled:opacity-30" onClick={() => setQuestionIndex(questionIndex - 1)}><ChevronRight className="size-4 rotate-180" /></button>
-                        <span aria-live="polite">{questionIndex + 1}/{questions.length}</span>
-                        <button type="button" aria-label="下一题" disabled={questionIndex === questions.length - 1} className="cursor-pointer disabled:cursor-default disabled:opacity-30" onClick={() => setQuestionIndex(questionIndex + 1)}><ChevronRight className="size-4" /></button>
-                    </div>
-                ) : null}
-            </div>
-            {options.map((option, index) => (
-                <label key={index} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 leading-5 hover:not-has-checked:bg-[var(--choice-hover)] has-checked:bg-[var(--choice-active)] has-checked:inset-ring-1 has-checked:inset-ring-[var(--choice-number-bg)] has-focus-visible:outline">
-                    <input type="radio" name="choice" className="peer sr-only" checked={answers[questionIndex] === index} onChange={() => setAnswers((previous) => ({ ...previous, [questionIndex]: index }))} />
-                    <span aria-hidden="true" className="mt-0.5 grid h-4 min-w-4 shrink-0 place-items-center rounded-sm bg-[var(--choice-active)] px-0.5 text-[11px] leading-none peer-checked:bg-[var(--choice-number-bg)] peer-checked:text-[color:var(--choice-number-text)]">{index + 1}</span>
-                    <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{option}</span>
-                </label>
-            ))}
-            <button type="submit" disabled={!allAnswered} className="mt-2! h-[26px] w-11 justify-self-end cursor-pointer rounded-lg text-xs! font-medium disabled:cursor-default disabled:opacity-40" style={{ background: theme.node.text, color: theme.node.panel }}>发送</button>
-        </form>
-    );
-}
-
-function AssistantMessages({ messages, nodeById, onFocusNode, onRetry, onSubmitChoice }: { messages: CanvasAssistantMessage[]; nodeById: ReadonlyMap<string, CanvasNodeData>; onFocusNode: (nodeId: string) => void; onRetry: (message: CanvasAssistantMessage) => void; onSubmitChoice?: (text: string) => Promise<void> }) {
+function AssistantMessages({ messages, nodeById, onFocusNode, onRetry, onSubmitChoice, screenwriting }: { messages: CanvasAssistantMessage[]; nodeById: ReadonlyMap<string, CanvasNodeData>; onFocusNode: (nodeId: string) => void; onRetry: (message: CanvasAssistantMessage) => void; screenwriting: boolean; onSubmitChoice?: (text: string, start: boolean) => Promise<void> }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const copyText = useCopyText();
     const markdownComponents = useMemo<Components>(() => ({
@@ -1049,7 +1044,8 @@ function AssistantMessages({ messages, nodeById, onFocusNode, onRetry, onSubmitC
                                 {message.role === "assistant" ? (
                                     <AssistantMarkdown components={markdownComponents}>{message.text}</AssistantMarkdown>
                                 ) : <UserMessageContent message={message} showSkills={showSkills} />}
-                                {submitChoice && questions?.length ? <AssistantChoiceCard questions={questions} onSubmit={submitChoice} /> : null}
+                                {submitChoice && (questions?.length || (screenwriting && message.scriptReview)) ?
+                                    <AssistantChoiceCard questions={questions || []} screenwriting={screenwriting} reviewPlan={!!message.scriptReview} onSubmit={submitChoice}>{null}</AssistantChoiceCard> : null}
                             </div>
                         ) : null}
                         {!running && message.text ? (

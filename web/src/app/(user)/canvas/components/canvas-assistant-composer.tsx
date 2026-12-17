@@ -17,6 +17,8 @@ import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
 
 export type CanvasAssistantComposerProps = {
     prompt: string;
+    screenwriting?: boolean;
+    onScreenwritingChange?: (enabled: boolean) => void;
     isRunning: boolean;
     codexControls?: ReactNode;
     contextUsage?: CanvasAgentContextUsage;
@@ -40,6 +42,8 @@ export type CanvasAssistantComposerProps = {
 
 export function CanvasAssistantComposer({
     prompt,
+    screenwriting,
+    onScreenwritingChange,
     isRunning,
     codexControls,
     contextUsage,
@@ -88,6 +92,7 @@ export function CanvasAssistantComposer({
     return (
         <div className="px-2 pb-2" onWheelCapture={(event) => event.stopPropagation()}>
             <div className="rounded-2xl border px-3 pb-3 pt-3" style={{ background: theme.toolbar.panel, borderColor: theme.node.stroke }}>
+                {screenwriting && <Button size="small" className="mb-2" disabled={isRunning} onClick={() => onScreenwritingChange?.(false)}>编剧模式 ×</Button>}
                 <CanvasPromptChipInput
                     value={prompt}
                     references={promptReferences}
@@ -109,10 +114,11 @@ export function CanvasAssistantComposer({
                             trigger={["click"]}
                             menu={{
                                 items: [
+                                    ...(onScreenwritingChange ? [{ key: "script", disabled: isRunning, label: screenwriting ? "关闭编剧模式" : "开启编剧模式" }] : []),
                                     { key: "upload", icon: <Upload className="size-4" />, label: "上传文件" },
                                     { key: "assets", icon: <FolderOpen className="size-4" />, label: "我的素材" },
                                 ],
-                                onClick: ({ key }) => (key === "upload" ? onOpenUpload() : onOpenAssets()),
+                                onClick: ({ key }) => key === "script" ? onScreenwritingChange?.(!screenwriting) : (key === "upload" ? onOpenUpload() : onOpenAssets()),
                             }}
                         >
                             <Button type="text" shape="circle" className="!h-8 !w-8 !min-w-8" style={{ color: theme.node.text }} icon={<Menu className="size-4" />} aria-label="添加素材" />
