@@ -1,10 +1,12 @@
 import { create } from "zustand";
+import { shallow } from "zustand/vanilla/shallow";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import { nanoid } from "nanoid";
 import { localForageStorage } from "@/lib/localforage-storage";
-import { deleteImagePreviews } from "@/services/image-storage";
-import { listCanvasProjects, saveCanvasProject, syncCanvasProjects } from "@/services/api/canvas-tasks";
+import { pendingAssetKeys, useAssetStore } from "@/stores/use-asset-store";
+import { collectImageStorageKeys, deleteImagePreviews } from "@/services/image-storage";
+import { deleteCanvasProjects, listCanvasProjects, saveCanvasProject, syncCanvasProjects, watchCanvasHistory } from "@/services/api/canvas-tasks";
 import { fetchUserConfig } from "@/services/api/user-config";
 import { useUserStore } from "@/stores/use-user-store";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
@@ -56,8 +58,57 @@ type PersistedCanvasState = Pick<CanvasStore, "projects">;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPersistState: PersistedCanvasState | null = null;
 let accountCanvasSyncEnabled = false;
-const projectSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const pendingProjectSaves = new Map<string, { token: string; project: CanvasProject }>();
+type Editor = {
+    session: string; read: (live?: CanvasNodeData[]) => Set<string>; token: string;
+    removed?: string[]; closed?: boolean; sent?: boolean; watch?: AbortController;
+    revision: () => number;
+    saved?: { project: CanvasProject; revision: number };
+};
+const editors = new Map<string, Editor>();
+type ProjectSave = { token: string; project: CanvasProject; editor?: Editor; timer?: ReturnType<typeof setTimeout> };
+const pendingProjectSaves = new Map<string, ProjectSave>();
+
+const serverKey = (key: string) => key.startsWith("server:") && !key.startsWith("server:webdav:");
+const cloudKey = (key: string) => key.startsWith("http") || serverKey(key);
+
+async function localReferences(exclude: string[], token: string, readShared = true) {
+    const keys = await pendingAssetKeys(token, readShared);
+    for (const [id, p] of pendingProjectSaves)
+        if (p.token === token && !exclude.includes(id)) collectImageStorageKeys(p.project, keys, undefined, undefined, true);
+    return [...keys].filter(cloudKey);
+}
+
+export function sameNodesExceptPosition(a: CanvasNodeData[], b: CanvasNodeData[]) {
+    return a === b || (a.length === b.length && a.every((node, i) => {
+        const other = b[i];
+        return node === other || (node.metadata === other.metadata && node.id === other.id && node.type === other.type &&
+            node.title === other.title && node.width === other.width && node.height === other.height);
+    }));
+}
+
+export function trackCanvasHistory(id: string, read: Editor["read"], revision: () => number) {
+    const editor: Editor = { session: nanoid(), read, revision, token: useUserStore.getState().token };
+    editors.set(id, editor);
+    return (keys?: Map<string, string>) => {
+        editor.closed = true;
+        editor.watch?.abort();
+        const project = useCanvasStore.getState().openProject(id);
+        const token = useUserStore.getState().token;
+        if (project && editor.token === token) {
+            if (keys) editor.removed = [...new Set(keys.values())].filter(serverKey);
+            if (editor.sent || pendingProjectSaves.has(id) || editor.removed?.length) queueProjectSave(project, true);
+            if (keys) useAssetStore.getState().cleanupImages(undefined, keys, token);
+        }
+        editors.delete(id);
+    };
+}
+
+export function refreshClipboardHistory(id: string) {
+    const editor = editors.get(id);
+    if (!editor?.sent || editor.token !== useUserStore.getState().token) return;
+    const project = useCanvasStore.getState().openProject(id);
+    if (project) queueProjectSave(project);
+}
 const savingProjects = new Set<string>();
 
 function waitForUserStoreHydration() {
@@ -76,44 +127,81 @@ function waitForUserStoreHydration() {
     });
 }
 
-async function flushProjectSave(id: string) {
-    if (savingProjects.has(id) || projectSaveTimers.has(id)) return;
-    const pending = pendingProjectSaves.get(id);
-    pendingProjectSaves.delete(id);
-    if (!pending || !accountCanvasSyncEnabled || useUserStore.getState().token !== pending.token) return;
-
-    savingProjects.add(id);
-    await saveCanvasProject(pending.token, pending.project).catch(() => undefined);
-    savingProjects.delete(id);
-    void flushProjectSave(id);
+function scheduleSave(pending: ProjectSave, delay: number) {
+    pending.timer = setTimeout(() => {
+        pending.timer = undefined;
+        void flushProjectSave(pending.project.id);
+    }, delay);
 }
 
-function queueProjectSave(project: CanvasProject) {
-    const token = useUserStore.getState().token;
-    const previous = projectSaveTimers.get(project.id);
-    if (previous) clearTimeout(previous);
-    projectSaveTimers.delete(project.id);
-    if (!token || !accountCanvasSyncEnabled) {
-        pendingProjectSaves.delete(project.id);
-        return;
+async function flushProjectSave(id: string) {
+    const pending = pendingProjectSaves.get(id);
+    if (!pending || pending.timer || savingProjects.has(id) || !accountCanvasSyncEnabled || useUserStore.getState().token !== pending.token) return;
+    savingProjects.add(id);
+    const { token, project, editor } = pending;
+    try {
+        const revision = editor?.revision() ?? 0;
+        const saved = editor?.saved;
+        const moving = editor && !editor.closed && saved && saved.revision === revision && pendingProjectSaves.size === 1 &&
+            shallow({ ...saved.project, nodes: project.nodes, updatedAt: project.updatedAt }, project) &&
+            sameNodesExceptPosition(saved.project.nodes, project.nodes);
+        const candidates = !moving && editor && !editor.closed ? [...editor.read(project.nodes)].filter(cloudKey) : [];
+        const live = candidates.length ? collectImageStorageKeys(project, new Set(), undefined, undefined, true) : undefined;
+        const held = live ? candidates.filter(key => !live.has(key)) : [];
+        if (editor && held.length) editor.sent = true;
+        const session = !moving && editor?.sent ? editor.session : undefined;
+        const reply = await saveCanvasProject(token, project, moving ? undefined : {
+            session, held, removed: editor?.removed, keep: await localReferences([id], token, !!session || !!editor?.closed),
+        });
+        if (!editor || editor.closed || editor.token !== token || useUserStore.getState().token !== token) return;
+        const stored = "watch" in reply ? reply.project : reply;
+        editor.saved = stored.updatedAt === project.updatedAt ? { project, revision } : undefined;
+        if (!session || !("watch" in reply)) return;
+        editor.sent = reply.watch;
+        if (reply.watch && !editor.watch) {
+            editor.watch = new AbortController();
+            void watchCanvasHistory(token, session, editor.watch.signal);
+        } else if (!reply.watch) {
+            editor.watch?.abort();
+            editor.watch = undefined;
+        }
+    } catch (error) {
+        if (editor) editor.saved = undefined;
+        console.error("画布保存失败", error);
+        const message = error instanceof Error ? error.message : "";
+        if (message === "画布项目已删除") {
+            if (pendingProjectSaves.get(id)?.token === token) cancelProjectSaves([id]);
+            editor?.watch?.abort();
+            if (editor) editor.closed = true;
+        } else if (pendingProjectSaves.get(id) === pending && message !== "引用的云端文件已删除或正在删除") {
+            scheduleSave(pending, 5000);
+        }
+    } finally {
+        savingProjects.delete(id);
+        if (pendingProjectSaves.get(id) !== pending) void flushProjectSave(id);
+        else if (!pending.timer) pendingProjectSaves.delete(id);
     }
-    pendingProjectSaves.set(project.id, { token, project });
-    projectSaveTimers.set(
-        project.id,
-        setTimeout(() => {
-            projectSaveTimers.delete(project.id);
-            void flushProjectSave(project.id);
-        }, 400),
-    );
+}
+
+function queueProjectSave(project: CanvasProject, immediate = false) {
+    const token = useUserStore.getState().token;
+    if (!token || !accountCanvasSyncEnabled) return cancelProjectSaves([project.id]);
+    clearTimeout(pendingProjectSaves.get(project.id)?.timer);
+    const editor = editors.get(project.id);
+    if (editor && editor.token !== token) {
+        editor.watch?.abort();
+        Object.assign(editor, { token, saved: undefined, session: nanoid(), sent: false, watch: undefined });
+    }
+    const pending = { token, project, editor };
+    pendingProjectSaves.set(project.id, pending);
+    if (immediate) void flushProjectSave(project.id);
+    else scheduleSave(pending, 400);
 }
 
 function cancelProjectSaves(ids: string[]) {
     ids.forEach((id) => {
+        clearTimeout(pendingProjectSaves.get(id)?.timer);
         pendingProjectSaves.delete(id);
-        const timer = projectSaveTimers.get(id);
-        if (!timer) return;
-        clearTimeout(timer);
-        projectSaveTimers.delete(id);
     });
 }
 
@@ -139,9 +227,12 @@ async function reconcileCanvasProjects(
                     existingLocalProjects,
                 ),
             )
-            .catch(() =>
-                mergeCanvasProjects(remoteProjects, localProjects),
-            )
+            .catch(error => {
+                if (token === useUserStore.getState().token && error instanceof Error &&
+                    (error.message === "引用的云端文件已删除或正在删除" || error.message === "云端文件删除处理中"))
+                    missingProjects.forEach(p => queueProjectSave(p));
+                return mergeCanvasProjects(remoteProjects, localProjects);
+            })
         : mergeCanvasProjects(remoteProjects, existingLocalProjects);
 
     localProjects.forEach((project) => {
@@ -325,17 +416,33 @@ export const useCanvasStore = create<CanvasStore>()(
                 queueProjectSave(nextProject);
             },
             deleteProjects: (ids) => {
+                const token = useUserStore.getState().token;
+                const editor = ids.length === 1 ? editors.get(ids[0]) : undefined;
+                const selected = new Set(ids);
+                const removed = get().projects.filter(p => selected.has(p.id));
+                const keys = new Map<string, string>();
+                collectImageStorageKeys(removed, new Set(), undefined, keys, true).forEach(k => keys.set(k, k));
+                editor?.read(removed[0]?.nodes).forEach(k => keys.set(k, k));
+                const removedKeys = [...new Set(keys.values())].filter(serverKey);
                 cancelProjectSaves(ids);
-                void deleteImagePreviews(
-                    get().projects
-                        .filter((project) => ids.includes(project.id))
-                        .flatMap((project) => project.nodes.map((node) => `canvas-node:${project.id}:${node.id}`)),
-                );
-                set((state) => ({
-                    projects: state.projects.filter(
-                        (project) => !ids.includes(project.id),
-                    ),
-                }));
+                void deleteImagePreviews(removed.flatMap(p => p.nodes.map(node => `canvas-node:${p.id}:${node.id}`)));
+                set({ projects: get().projects.filter(project => !selected.has(project.id)) });
+                const send = async () => {
+                    if (useUserStore.getState().token !== token) return;
+                    try {
+                        if (token) {
+                            const keep = await localReferences(ids, token);
+                            if (useUserStore.getState().token !== token) return;
+                            await deleteCanvasProjects(ids, keep, editor?.session, removedKeys);
+                        }
+                    } catch (error) {
+                        console.error("画布删除同步失败", error);
+                        setTimeout(send, 5000);
+                        return;
+                    }
+                    if (useUserStore.getState().token === token) useAssetStore.getState().cleanupImages(undefined, keys, token);
+                };
+                void send();
             },
             updateProject: (id, patch) => {
                 const project = get().projects.find(

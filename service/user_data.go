@@ -270,13 +270,11 @@ func CurrentUserAssetData(ctx context.Context) (json.RawMessage, error) {
 }
 
 func SaveCurrentUserAssetData(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
-	config, err := saveCurrentUserConfigField(ctx, func(config *model.UserConfig) {
-		config.AssetData = string(raw)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return json.RawMessage(config.AssetData), nil
+	user, ok := UserFromContext(ctx)
+	if !ok || user.ID == "" { return nil, errors.New("请先登录") }
+	data, err := repository.SaveUserAssets(user.ID, raw, now())
+	if errors.Is(err, repository.ErrMissingMedia) || errors.Is(err, repository.ErrMediaDeleting) { return nil, safeMessageError{message: err.Error()} }
+	return data, err
 }
 
 func currentUserConfig(ctx context.Context) (model.UserConfig, error) {

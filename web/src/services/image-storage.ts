@@ -47,6 +47,7 @@ export type UserWebDAVStorageProvider = UserStorageProviderBase & {
 export type UserStorageProvider = UserS3StorageProvider | UserWebDAVStorageProvider;
 
 type UploadImageOptions = {
+    studio?: string;
     localOnly?: boolean;
     token?: string;
 };
@@ -379,7 +380,7 @@ export async function uploadImage(input: string | Blob, options: UploadImageOpti
         blob = url;
     }
     if (!options.localOnly) {
-        const serverUpload = await maybeUploadImageToServer(blob, options.token);
+        const serverUpload = await maybeUploadImageToServer(blob, options.token, options.studio);
         if (serverUpload) return serverUpload;
     }
     const storageKey = `image:${nanoid()}`;
@@ -491,7 +492,7 @@ async function resolveLocalImageUrl(storageKey: string) {
     return url;
 }
 
-async function maybeUploadImageToServer(blob: Blob, tokenOverride?: string): Promise<UploadedImage | null> {
+async function maybeUploadImageToServer(blob: Blob, tokenOverride?: string, studio?: string): Promise<UploadedImage | null> {
     const config = await loadStorageConfig().catch(() => null);
     if (tokenOverride !== undefined && useUserStore.getState().token !== tokenOverride) {
         throw new Error("登录状态已变化");
@@ -502,7 +503,7 @@ async function maybeUploadImageToServer(blob: Blob, tokenOverride?: string): Pro
     if (!config || !useServerStorage) return null;
     const token = tokenOverride === undefined ? useUserStore.getState().token : tokenOverride;
     if (userProvider?.type === "webdav") {
-        const directUpload = await uploadWebDAVImageDirect(blob, `image-${nanoid()}.${imageExtension(blob.type)}`, userProvider);
+        const directUpload = await uploadWebDAVImageDirect(blob, `image-${nanoid()}.${imageExtension(blob.type)}`, userProvider, studio);
         if (directUpload) return directUpload;
     }
     if (!token) {
@@ -518,6 +519,7 @@ async function maybeUploadImageToServer(blob: Blob, tokenOverride?: string): Pro
         }
     }
     const formData = new FormData();
+    if (studio) formData.append("studio", studio);
     formData.append("file", blob, `image-${nanoid()}.${imageExtension(blob.type)}`);
     if (userProvider) formData.append("provider", JSON.stringify(toProviderPayload(userProvider)));
     const response = await fetch("/api/v1/files", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: formData });
@@ -531,9 +533,9 @@ async function maybeUploadImageToServer(blob: Blob, tokenOverride?: string): Pro
     return { ...payload.data, width: payload.data.width || meta.width, height: payload.data.height || meta.height, mimeType: payload.data.mimeType || blob.type || "image/png", bytes: payload.data.bytes || blob.size };
 }
 
-async function uploadWebDAVImageDirect(blob: Blob, filename: string, provider: UserWebDAVStorageProvider): Promise<UploadedImage | null> {
+async function uploadWebDAVImageDirect(blob: Blob, filename: string, provider: UserWebDAVStorageProvider, studio?: string): Promise<UploadedImage | null> {
     const direct = await import("@/services/webdav-direct-storage");
-    const uploaded = await direct.persistDirectWebDAV(provider, blob, filename);
+    const uploaded = await direct.persistDirectWebDAV(provider, blob, filename, studio);
     return uploaded ? cacheAnonymousImage({ ...uploaded, width: 0, height: 0 }, blob) : null;
 }
 
@@ -606,7 +608,7 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
     throw new Error(lastError || "读取参考图失败");
 }
 
-export async function deleteStoredImages(keys: Iterable<string>, ownerToken?: string) {
+export async function deleteStoredImages(keys: Iterable<string>, ownerToken?: string, failed?: Set<string>, cache = { store, objectUrls }, cacheOnly = false) {
     const { useAssetStore } = await import("@/stores/use-asset-store");
     const assetKeys = new Set(
         useAssetStore.getState().assets
@@ -616,37 +618,66 @@ export async function deleteStoredImages(keys: Iterable<string>, ownerToken?: st
     await Promise.all(
         Array.from(new Set(keys)).map(async (key) => {
             if (assetKeys.has(key) || (ownerToken !== undefined && useUserStore.getState().token !== ownerToken)) return;
-            if (key.startsWith("server:")) {
-                await deleteServerImage(key);
-                return;
+            try {
+                if (cacheOnly) serverUrls.delete(key.slice("server:".length));
+                else if (key.startsWith("server:") && !await deleteServerImage(key)) return;
+                const url = cache.objectUrls.get(key);
+                if (url) URL.revokeObjectURL(url);
+                cache.objectUrls.delete(key);
+                await cache.store.removeItem(key);
+                clearAutoSyncCache(key);
+            } catch (error) {
+                if (!failed) throw error;
+                failed.add(key);
+                console.error("文件删除失败", error);
             }
-            const url = objectUrls.get(key);
-            if (url) URL.revokeObjectURL(url);
-            objectUrls.delete(key);
-            await store.removeItem(key);
-            clearAutoSyncCache(key);
         }),
     );
 }
 
-export async function cleanupUnusedImages(usedData: unknown, storageKeys: ReadonlyMap<string, string> = new Map(), ownerToken?: string) {
-    const usedKeys = collectImageStorageKeys(usedData, new Set(), storageKeys);
-    const unused = Array.from(new Set(storageKeys.values())).filter((key) => key.startsWith("server:") && !usedKeys.has(key));
-    await store.iterate((_value, key) => {
-        if (!usedKeys.has(key)) unused.push(key);
-    });
-    await deleteStoredImages(unused, ownerToken);
+export async function cleanupUnusedImages(usedData: unknown, storageKeys: ReadonlyMap<string, string> = new Map(), ownerToken?: string, usedKeys = new Set<string>()) {
+    const urls = new Map(storageKeys);
+    objectUrls.forEach((url, key) => urls.set(url, key));
+    for (const [url, key] of urls) if (usedKeys.has(url)) usedKeys.add(key);
+    collectImageStorageKeys(usedData, usedKeys, urls, undefined, true, new Set<object>());
+    const unused = [...storageKeys.values()].filter(key => key.startsWith("server:") && !usedKeys.has(key));
+    for (const key of await store.keys()) if (!usedKeys.has(key)) unused.push(key);
+    if (!unused.length) return;
+    const failed = new Set<string>();
+    await deleteStoredImages(unused, ownerToken, failed);
+    if (failed.size) {
+        const retry = new Map([...storageKeys].filter(([, key]) => failed.has(key)));
+        failed.forEach(key => retry.set(key, key));
+        return retry;
+    }
 }
 
-export function collectImageStorageKeys(value: unknown, keys = new Set<string>(), knownUrls?: ReadonlyMap<string, string>, capturedUrls?: Map<string, string>) {
+const mediaFields = new Set(["storageKey", "coverStorageKey", "references", "logKeys", "held", "keep", "url", "urls", "dataUrl", "coverUrl", "imageUrl", "imageUrls", "videoUrl", "audioUrl", "image_url", "image_urls", "video_url", "audio_url", "firstFrame", "lastFrame", "videoReferences", "audioReferences", "thumbnails"]);
+
+export function collectImageStorageKeys(value: unknown, keys = new Set<string>(), knownUrls?: ReadonlyMap<string, string>, capturedUrls?: Map<string, string>, includeUrls = false, seen?: Set<object>, field = "storageKey") {
     if (typeof value === "string") {
+        if (!mediaFields.has(field)) return keys;
         if (value.startsWith("image:") || value.startsWith("server:")) keys.add(value);
+        else if (includeUrls) {
+            const match = /^(?:\/api\/files\/|https?:\/\/[^?#]+\/)([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})(?:\/content|\.[^/?#]+)?(?:[?#].*)?$/.exec(value);
+            if (match) {
+                const path = "/api/files/" + match[1] + "/content";
+                const address = value.split(/[?#]/, 1)[0];
+                keys.add(address === path || (typeof location !== "undefined" && address === location.origin + path)
+                    ? "server:" + match[1] : value);
+            }
+        }
         const referencedKey = knownUrls?.get(value);
         if (referencedKey) keys.add(referencedKey);
         return keys;
     }
-    if (!value || typeof value !== "object") return keys;
-    if ("storageKey" in value && typeof value.storageKey === "string" && (value.storageKey.startsWith("image:") || value.storageKey.startsWith("server:"))) {
+    if (!value || typeof value !== "object" || seen?.has(value)) return keys;
+    if (Array.isArray(value)) {
+        for (const item of value) collectImageStorageKeys(item, keys, knownUrls, capturedUrls, includeUrls, seen, field);
+        return keys;
+    }
+    if (field !== "metadata" && !("content" in value)) seen?.add(value);
+    if ("storageKey" in value && typeof value.storageKey === "string" && value.storageKey.includes(":")) {
         keys.add(value.storageKey);
         if (capturedUrls) {
             for (const field of ["content", "url", "dataUrl"]) {
@@ -655,7 +686,13 @@ export function collectImageStorageKeys(value: unknown, keys = new Set<string>()
             }
         }
     }
-    Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectImageStorageKeys(child, keys, knownUrls, capturedUrls)) : collectImageStorageKeys(item, keys, knownUrls, capturedUrls)));
+    const record = value as Record<string, unknown>;
+    for (const name of Object.keys(record)) {
+        let child = name;
+        if (name === "metadata" && typeof record.type === "string" && /^(image|panorama|video|audio)$/.test(record.type)) child = "mediaMetadata";
+        if (name === "content" && (field === "mediaMetadata" || field === "videoEdit" || field === "mediaSize")) child = "url";
+        collectImageStorageKeys(record[name], keys, knownUrls, capturedUrls, includeUrls, seen, child);
+    }
     return keys;
 }
 
@@ -768,24 +805,12 @@ async function deleteServerImage(storageKey: string) {
     if (storageKey.startsWith("server:webdav:") && provider?.type !== "webdav") return;
     if (provider?.type === "webdav") {
         const direct = await import("@/services/webdav-direct-storage");
-        if (await direct.deletePersistedDirectWebDAV(provider, storageKey)) {
-            clearAutoSyncCache(storageKey);
-            const url = objectUrls.get(storageKey);
-            if (url) URL.revokeObjectURL(url);
-            objectUrls.delete(storageKey);
-            await store.removeItem(storageKey);
-            return;
-        }
+        if (await direct.deletePersistedDirectWebDAV(provider, storageKey)) return true;
     }
     if (!token) {
         if (!provider) return;
         await deleteAnonymousStorageFile(id, toProviderPayload(provider));
-        clearAutoSyncCache(storageKey);
-        const url = objectUrls.get(storageKey);
-        if (url) URL.revokeObjectURL(url);
-        objectUrls.delete(storageKey);
-        await store.removeItem(storageKey);
-        return;
+        return true;
     }
     const response = await fetch(`/api/v1/files/${encodeURIComponent(id)}`, {
         method: "DELETE",
@@ -793,8 +818,8 @@ async function deleteServerImage(storageKey: string) {
         body: JSON.stringify(provider ? { provider: toProviderPayload(provider) } : {}),
     });
     const payload = (await response.json().catch(() => null)) as { code?: number; msg?: string } | null;
-    if (!response.ok || payload?.code !== 0) throw new Error(payload?.msg || "删除服务端图片失败");
-    clearAutoSyncCache(storageKey);
+    if (!response.ok || payload?.code !== 0) throw new Error(payload?.msg || "删除服务端文件失败");
+    return true;
 }
 
 function blobToDataUrl(blob: Blob) {

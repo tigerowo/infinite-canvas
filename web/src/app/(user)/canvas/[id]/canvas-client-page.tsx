@@ -7,7 +7,7 @@ import { useParams, useRouter } from "next/navigation";
 import { ChevronLeft, ChevronRight, Download, Globe2, Home, ImageIcon, Images, Layers3, List, Maximize, Menu, Bot, Music2, PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, Redo2, Settings2, Trash2, Undo2, Upload, Video, Volume2, VolumeX, X } from "lucide-react";
 import { saveAs } from "file-saver";
 
-import { deleteCanvasProjects, stopCanvasTask } from "@/services/api/canvas-tasks";
+import { stopCanvasTask } from "@/services/api/canvas-tasks";
 import { createCanvasImageTask, pollCanvasImageTaskStatus, requestImageQuestion, type CanvasImageTask } from "@/services/api/image";
 import { createCanvasAudioTask, pollCanvasAudioTaskStatus, type CanvasAudioTask } from "@/services/api/audio";
 import { createVideoGenerationTask, pollVideoGenerationTaskStatus, VIDEO_POLL_INTERVAL_MS, type VideoResponse } from "@/services/api/video";
@@ -77,7 +77,7 @@ import { CanvasToolbar } from "../components/canvas-toolbar";
 import { AssetPickerModal, type AssetPickerTab } from "../components/asset-picker-modal";
 import { CanvasZoomControls } from "../components/canvas-zoom-controls";
 import { CANVAS_ASSET_DRAG_TYPE, CanvasSidePanel } from "../components/canvas-side-panel";
-import { DEFAULT_CANVAS_AGENT_PANEL, DEFAULT_CANVAS_SIDE_PANEL, useCanvasStore } from "../stores/use-canvas-store";
+import { DEFAULT_CANVAS_AGENT_PANEL, DEFAULT_CANVAS_SIDE_PANEL, refreshClipboardHistory, sameNodesExceptPosition, trackCanvasHistory, useCanvasStore } from "../stores/use-canvas-store";
 import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
 import { assistantReferenceContentFromNode, buildAllCanvasResourceReferences, buildNodeMentionReferences, canvasResourceLabel, getConnectedConfigResourceNodes, getContextResourceNodes, isCanvasReferenceNode, setNodeReferenceOrder } from "../utils/canvas-resource-references";
 import { buildCanvasAgentContext } from "../agent/canvas-agent-context";
@@ -349,6 +349,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const lastHistoryRef = useRef<CanvasHistoryEntry | null>(null);
     const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const historyCleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const mediaRevision = useRef(0);
     const historyCleanupKeysRef = useRef(new Map<string, string>());
     const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const sidePanelSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -490,6 +491,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         const run = nodeTaskRunsRef.current.get(`${nodeId}:${id}`);
         if (!run || run.controller.signal.aborted || (run.task && canvasVideoTaskCompleted(run.task) && !canvasVideoTaskCompleted(task) && !canvasTaskFailed(task.status))) return task;
         const next = run.mediaSize && run.mediaSize.content === canvasTaskMediaURL(task) ? { ...task, mediaSize: run.mediaSize } : task;
+        mediaRevision.current++;
         run.task = next;
         return next;
     }, []);
@@ -575,8 +577,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     );
 
     const cleanupCanvasFiles = useCallback(
-        (extra?: unknown, storageKeys?: ReadonlyMap<string, string>) => {
-            cleanupAssetImages({ extra, history: historyRef.current, lastHistory: lastHistoryRef.current, tasks: Array.from(nodeTaskRunsRef.current.values()) }, storageKeys);
+        (extra?: unknown, storageKeys = new Map<string, string>(), removed?: unknown) => {
+            if (removed) collectImageStorageKeys(removed, new Set(), undefined, storageKeys).forEach(k => storageKeys.set(k, k));
+            if (removed) storageKeys.forEach((key, url) => historyCleanupKeysRef.current.set(url, key));
+            cleanupAssetImages({ extra, clipboard: clipboardRef.current, history: historyRef.current, lastHistory: lastHistoryRef.current, tasks: Array.from(nodeTaskRunsRef.current.values()) }, storageKeys, useUserStore.getState().token);
         },
         [cleanupAssetImages],
     );
@@ -612,17 +616,25 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         return () => window.removeEventListener("keydown", handlePreviewKeyDown);
     }, [previewNodeId, getBatchGroupNodes]);
 
-    useEffect(() => () => {
-        const storageKeys = historyCleanupKeysRef.current;
-        collectImageStorageKeys([historyRef.current, lastHistoryRef.current, Array.from(nodeTaskRunsRef.current.values())], new Set(), undefined, storageKeys).forEach((key) => storageKeys.set(key, key));
-        historyCleanupKeysRef.current = new Map<string, string>();
-        if (historyCleanupTimerRef.current) {
-            clearTimeout(historyCleanupTimerRef.current);
-            historyCleanupTimerRef.current = null;
-        }
-        const usedKeys = collectImageStorageKeys(nodesRef.current, new Set(), storageKeys);
-        if (Array.from(storageKeys.values()).some((key) => !usedKeys.has(key))) cleanupAssetImages({ nodes: nodesRef.current }, storageKeys, useUserStore.getState().token);
-    }, [cleanupAssetImages]);
+    useEffect(() => {
+        const read = (live?: CanvasNodeData[], captured?: Map<string, string>) =>
+            collectImageStorageKeys([clipboardRef.current, historyRef.current, lastHistoryRef.current, ...nodeTaskRunsRef.current.values()],
+                new Set(), undefined, captured, !captured, new Set<object>(live));
+        const close = trackCanvasHistory(projectId, read, () => mediaRevision.current);
+        return () => {
+            const storageKeys = historyCleanupKeysRef.current;
+            read(undefined, storageKeys).forEach(key => storageKeys.set(key, key));
+            historyCleanupKeysRef.current = new Map<string, string>();
+            if (historyCleanupTimerRef.current) {
+                clearTimeout(historyCleanupTimerRef.current);
+                historyCleanupTimerRef.current = null;
+            }
+            if (!storageKeys.size) return close();
+            const usedKeys = collectImageStorageKeys(nodesRef.current, new Set(), storageKeys, undefined, true);
+            for (const key of storageKeys.values()) if (!usedKeys.has(key)) return close(storageKeys);
+            close();
+        };
+    }, [projectId]);
 
     useEffect(() => {
         if (!hydrated) return;
@@ -715,22 +727,29 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const current = createHistoryEntry();
             const last = lastHistoryRef.current;
             if (!last) return;
-            const historyDropped = historyRef.current.past.length >= 10 || historyRef.current.future.length > 0;
-            if (historyDropped) {
-                const dropped = [...historyRef.current.past.slice(0, -9), ...historyRef.current.future];
-                collectImageStorageKeys([dropped, Array.from(nodeTaskRunsRef.current.values())], new Set(), undefined, historyCleanupKeysRef.current).forEach((key) => historyCleanupKeysRef.current.set(key, key));
-                const retainedNodes = [...current.nodes, ...last.nodes, ...historyRef.current.past.slice(-9).flatMap((entry) => entry.nodes)];
-                const retainedRuns = new Set(retainedNodes.map((node) => `${node.id}:${node.metadata?.clientTaskId || ""}`));
+            const { past, future } = historyRef.current;
+            const dropped: unknown[] = future.filter(entry => !sameNodesExceptPosition(entry.nodes, last.nodes));
+            if (past.length >= 10 && !sameNodesExceptPosition(past[0].nodes, past[1].nodes)) dropped.push(past[0]);
+            if ((past.length >= 10 || future.length) && nodeTaskRunsRef.current.size) {
+                const retainedNodes = [...current.nodes, ...last.nodes, ...past.slice(-9).flatMap(entry => entry.nodes)];
+                const retainedRuns = new Set(retainedNodes.map(node => `${node.id}:${node.metadata?.clientTaskId || ""}`));
                 nodeTaskRunsRef.current.forEach((run, key) => {
-                    if (key.includes(":") && !retainedRuns.has(key)) { delete run.task; delete run.mediaSize; nodeTaskRunsRef.current.delete(key); }
+                    if (!key.includes(":") || retainedRuns.has(key)) return;
+                    if (run.task || run.mediaSize) dropped.push({ ...run });
+                    delete run.task;
+                    delete run.mediaSize;
+                    nodeTaskRunsRef.current.delete(key);
                 });
             }
+            if (dropped.length || !sameNodesExceptPosition(last.nodes, current.nodes)) mediaRevision.current++;
             historyRef.current.past = [...historyRef.current.past.slice(-9), last];
             historyRef.current.future = [];
             setHistoryState({ canUndo: true, canRedo: false });
             lastHistoryRef.current = current;
             historyCommitTimerRef.current = null;
-            if (historyDropped) {
+            if (dropped.length) {
+                const keys = historyCleanupKeysRef.current;
+                collectImageStorageKeys(dropped, new Set(), undefined, keys).forEach(key => keys.set(key, key));
                 if (historyCleanupTimerRef.current) clearTimeout(historyCleanupTimerRef.current);
                 historyCleanupTimerRef.current = setTimeout(() => {
                     historyCleanupTimerRef.current = null;
@@ -1303,12 +1322,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             });
             const removedNodes = nodesRef.current.filter((node) => allIds.has(node.id));
             const remainingNodes = nodesRef.current.filter((node) => !allIds.has(node.id));
-            const removedKeys = collectImageStorageKeys(removedNodes);
-            const usedKeys = collectImageStorageKeys({ nodes: remainingNodes, assets: useAssetStore.getState().assets, history: historyRef.current, lastHistory: lastHistoryRef.current });
-            if ([...removedKeys].some((key) => !usedKeys.has(key))) {
-                collectImageStorageKeys(useCanvasStore.getState().projects.filter((project) => project.id !== projectId), usedKeys);
-            }
-            const disposableKeys = [...removedKeys].filter((key) => !usedKeys.has(key));
             setChatSessions((sessions) => sessions.map((session) => ({
                 ...session,
                 messages: session.messages.map((message) => ({
@@ -1321,7 +1334,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     } : reference),
                 })),
             })));
-            if (disposableKeys.length) void deleteStoredImages(disposableKeys).catch((error) => message.error(error instanceof Error ? error.message : "图片文件删除失败"));
             const nextNodes = remainingNodes.map((node) => {
                 const nextNode = node.metadata?.groupId && allIds.has(node.metadata.groupId) ? { ...node, metadata: { ...node.metadata, groupId: undefined } } : node;
                 const childIds = nextNode.metadata?.batchChildIds?.filter((childId) => !allIds.has(childId));
@@ -1367,9 +1379,9 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setRunningNodeId((current) => (current && allIds.has(current) ? null : current));
             setReferencePickerNodeId((current) => (current && allIds.has(current) ? null : current));
             setContextMenu((current) => (current?.type === "node" && allIds.has(current.nodeId) ? null : current));
-            cleanupCanvasFiles({ projectId, nodes: nextNodes, chatSessions });
+            cleanupCanvasFiles({ projectId, nodes: nextNodes }, undefined, removedNodes);
         },
-        [chatSessions, cleanupCanvasFiles, projectId],
+        [cleanupCanvasFiles, projectId],
     );
 
     const deleteConnection = useCallback((connectionId: string) => {
@@ -1403,7 +1415,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         setReferencePickerNodeId(null);
         deselectCanvas();
         setClearConfirmOpen(false);
-        cleanupCanvasFiles({ projectId, nodes: [], chatSessions: [] });
+        cleanupCanvasFiles({ projectId, nodes: [] }, undefined, nodesRef.current);
     }, [cleanupCanvasFiles, deselectCanvas, projectId]);
 
     const duplicateNode = useCallback((nodeId: string, kind: "copy" | "config" | "videoEdit" = "copy") => {
@@ -1531,12 +1543,18 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         const token = nanoid();
         event.clipboardData.setData(CANVAS_CLIPBOARD_TYPE, token);
         event.preventDefault();
+        const previous = clipboardRef.current;
+        mediaRevision.current++;
         clipboardRef.current = {
             token,
             nodes: copiedNodes,
             connections: connectionsRef.current.filter((connection) => copiedIds.has(connection.fromNodeId) && copiedIds.has(connection.toNodeId)).map((connection) => ({ ...connection })),
         };
-    }, []);
+        if (previous) {
+            cleanupCanvasFiles(undefined, undefined, previous.nodes);
+            refreshClipboardHistory(projectId);
+        }
+    }, [cleanupCanvasFiles, projectId]);
 
     const pasteCopiedNodes = useCallback(() => {
         const clipboard = clipboardRef.current;
@@ -1671,6 +1689,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             clearTimeout(historyCommitTimerRef.current);
             historyCommitTimerRef.current = null;
         }
+        mediaRevision.current++;
         applyingHistoryRef.current = true;
         let restoredConnections = entry.connections;
         const pendingRestores: [CanvasNodeData, CanvasNodeTaskRun][] = [];
@@ -1748,11 +1767,9 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, [createProject, router]);
 
     const deleteCurrentProject = useCallback(() => {
-        void deleteCanvasProjects([projectId]).catch(() => undefined);
         deleteProjects([projectId]);
-        cleanupAssetImages();
         router.push("/canvas");
-    }, [cleanupAssetImages, deleteProjects, projectId, router]);
+    }, [deleteProjects, projectId, router]);
 
     const handleCanvasMouseDown = useCallback(
         (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -3109,7 +3126,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         async (event: ReactChangeEvent<HTMLInputElement>) => {
             const files = Array.from(event.target.files || []);
             const file = files[0];
-            const target = uploadTargetRef.current;
+            const target = { nodeId: uploadTargetRef.current?.nodeId ?? "", position: uploadTargetRef.current?.position };
             if (!file || (!file.type.startsWith("image/") && !file.type.startsWith("video/") && !isAudioFile(file))) return;
             const targetNode = target?.nodeId ? nodesRef.current.find((node) => node.id === target.nodeId) : null;
             const targetRun = target?.nodeId ? nodeTaskRunsRef.current.get(target.nodeId) : undefined;
@@ -3124,6 +3141,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             if (target?.nodeId) {
                 const hideLoading = message.loading(isAudioFile(file) ? "正在上传音频..." : file.type.startsWith("video/") ? "正在上传视频..." : "正在上传图片...", 0);
                 try {
+                    const owner = useUserStore.getState().token;
                     const audio = isAudioFile(file) ? await uploadMediaFile(file, "audio") : null;
                     const video = !audio && file.type.startsWith("video/") ? await uploadMediaFile(file, "video") : null;
                     const image = !audio && !video ? await uploadImage(file) : null;
@@ -3191,6 +3209,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         setSelectedNodeIds(new Set([target.nodeId]));
                         setSelectedConnectionId(null);
                         setDialogNodeId(target.nodeId);
+                    } else if (!canApplyUpload && owner === useUserStore.getState().token) {
+                        cleanupCanvasFiles(undefined, undefined, image ?? video ?? audio);
                     }
                 } catch (error) {
                     console.error("Upload node file failed:", error);
@@ -3211,7 +3231,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             uploadTargetRef.current = null;
             event.target.value = "";
         },
-        [createAudioFileNode, createImageFileNode, createVideoFileNode, screenToCanvas, size.height, size.width],
+        [cleanupCanvasFiles, createAudioFileNode, createImageFileNode, createVideoFileNode, screenToCanvas, size.height, size.width],
     );
 
     function insertAssetAt(payload: InsertAssetPayload, position?: Position, nodeId?: string) {

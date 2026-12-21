@@ -38,6 +38,7 @@ description: 当前后端主要数据表与字段说明
 - `canvas_projects`
 - `user_configs`
 - `storage_objects`
+- `storage_object_refs`
 
 后续新增表时再同步补充本文档，未实际使用的规划表不提前写入。
 
@@ -99,7 +100,14 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 | `direct` | boolean | 是否由登录用户的浏览器直接上传至 WebDAV |
 | `created_by` | string | 创建用户 ID |
 | `created_at` | string | 创建时间 |
-| `deleted_at` | string | 预留字段；当前删除链路直接删除索引记录 |
+| `deleted_at` | string | 首次领取删除任务的时间，非空时禁止重新引用 |
+| `storage_target` | string | 个人配置按账号、管理员配置按配置 ID 区分，同时核对存储类型、地址、桶及 WebDAV 用户名。标识不含密钥或显示名称。旧文件按原配置 ID 和桶名匹配 |
+| `gc_at` | bigint | NULL 沿用原删除逻辑，-3 标记已删除的公开链接以拒绝迟到保存，-2 表示执行中，-1 表示后台托管，0 表示待删，正数为下次可领取的 Unix 毫秒时间。待同步引用只暂缓一次，60 秒后按实际引用判断 |
+| `attempts` | int | 已失败次数，依次等待 5 秒、1 分钟、5 分钟，后续每次等待 5 分钟 |
+
+### storage_object_refs
+
+`(object_id, source)` 为联合主键。业务引用与撤销记录分开保存。会话断开 60 秒后释放撤销引用，重连取消释放。
 
 ### prompts
 

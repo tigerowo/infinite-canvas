@@ -22,7 +22,7 @@ import { createZip } from "@/lib/zip";
 import { ARK_SEEDANCE_REFERENCE_LIMITS, boolConfig, isSeedanceVideoConfig, normalizeSeedanceRatio, seedanceReferenceLabel, seedanceVideoReferenceError, seedanceVideoReferenceHint, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { COGVIDEOX3_DURATIONS, isAgnesVideoV25Model, isCogVideoX3Model, modelKey, SEEDANCE_25_FLASH, normalizeCogVideoX3Duration, supportsVideoAudioGeneration, supportsVideoFrameReferences } from "@/lib/video-model-capabilities";
 import { deleteStoredMedia, downloadRemoteMedia, resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer } from "@/services/file-storage";
-import { deleteStoredImages, resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { deleteStoredImages, resolveImageUrl } from "@/services/image-storage";
 import { deleteVideoGenerationLogs, fetchVideoGenerationLogs, saveVideoGenerationLogs } from "@/services/api/generation-logs";
 import { createVideoGenerationTask, deleteVideoGenerationTask, listVideoGenerationTasks, pollVideoGenerationTaskStatus, VIDEO_POLL_INTERVAL_MS, VideoRequestError, type VideoResponse } from "@/services/api/video";
 import { stopCanvasTask } from "@/services/api/canvas-tasks";
@@ -31,6 +31,7 @@ import { useAssetStore } from "@/stores/use-asset-store";
 import { channelProtocolForConfig, normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig, type VideoElementItem, type VideoElementReference } from "@/stores/use-config-store";
 import { channelTranslationModelFields, useTranslationModelFields } from "@/stores/use-channel-translation-store";
 import { useThemeStore } from "@/stores/use-theme-store";
+import { useStudioInputs } from "@/hooks/use-studio-inputs";
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
@@ -108,7 +109,7 @@ type UpdateAiConfig = <K extends keyof AiConfig>(key: K, value: AiConfig[K]) => 
 type WorkbenchLayout = "side" | "bottom";
 type AssetPickerTarget = "general" | "image" | "video" | "audio" | "firstFrame" | "lastFrame" | "element";
 type WorkflowPollContext = { token: string; signal: AbortSignal };
-type VideoTaskRun = { id: string; controller: AbortController; backend?: GenerationLog["taskBackend"]; submission?: Promise<GenerationLog>; poll?: Promise<void>; settledLog?: GenerationLog; stopping?: boolean };
+type VideoTaskRun = { id: string; controller: AbortController; backend?: GenerationLog["taskBackend"]; submission?: Promise<GenerationLog>; saving?: Promise<void>; poll?: Promise<void>; settledLog?: GenerationLog; stopping?: boolean };
 
 const WORKBENCH_LAYOUT_KEY = "infinite-canvas:video-workbench-layout";
 const ZOE_REFERENCE_LIMITS = { ...ARK_SEEDANCE_REFERENCE_LIMITS, maxDurationMs: SEEDANCE_REFERENCE_LIMITS.maxDurationMs };
@@ -146,6 +147,9 @@ export default function VideoPage() {
     const [audioReferences, setAudioReferences] = useState<ReferenceAudio[]>([]);
     const [results, setResults] = useState<GenerationResult[]>([]);
     const [logs, setLogs] = useState<GenerationLog[]>([]);
+    const studio = useStudioInputs(token);
+    const [committed, setCommitted] = useState(0);
+    useEffect(() => studio.hold([...references, firstFrame, lastFrame, ...videoReferences, ...audioReferences], committed, effectiveConfig.videoElementList), [studio, committed, references, firstFrame, lastFrame, videoReferences, audioReferences, effectiveConfig.videoElementList]);
     const [running, setRunning] = useState(false);
     const [workbenchLayout, setWorkbenchLayoutState] = useState<WorkbenchLayout>("side");
     const [bottomSettingsCollapsed, setBottomSettingsCollapsed] = useState(true);
@@ -310,46 +314,29 @@ export default function VideoPage() {
         updateElementList(list.map((item, index) => index === elementIndex ? { ...item, references: updater(item.references).slice(0, 4) } : item));
     };
 
-    const addElementReferences = async (elementIndex: number, files?: FileList | null) => {
-        const selectedFiles = Array.from(files || []);
-        const list = normalizeKlingElementList(effectiveConfig.videoElementList);
-        const current = list[elementIndex];
+    const addElementReferences = async (elementIndex: number, files?: FileList | null, clipboard?: Blob[]) => {
+        const epoch = studio.epoch;
+        const current = normalizeKlingElementList(effectiveConfig.videoElementList)[elementIndex];
         if (!current) return;
-        const usable = selectedFiles.filter((file) => file.type.startsWith("image/") || file.type.startsWith("video/") || isSupportedAudioFile(file)).slice(0, Math.max(0, 4 - current.references.length));
-        const unsupported = selectedFiles.length - usable.length;
-        if (unsupported > 0) message.warning("已忽略超出数量或不支持的元素资源");
+        const room = Math.max(0, 4 - current.references.length);
+        const selected = Array.from(files || []);
+        const usable = selected.filter(file => file.type.startsWith("image/") || file.type.startsWith("video/") || isSupportedAudioFile(file)).slice(0, room);
+        if (selected.length > usable.length) message.warning("已忽略超出数量或不支持的元素资源");
         const hideLoading = usable.length ? message.loading("正在上传元素资源...", 0) : null;
         try {
-            const next = await Promise.all(usable.map(uploadElementReferenceFile));
+            const jobs: Promise<VideoElementReference | null>[] = clipboard ? clipboard.slice(0, room).map(async (blob, i) =>
+                ({ kind: "image" as const, ...await studio.image(blob, `clipboard-element-${i + 1}.png`) })) : usable.map(uploadElementReferenceFile);
+            const [next] = await studio.all(jobs);
+            if (!studio.commit(epoch, setCommitted, ...next)) return;
             const filtered = next.filter((item): item is VideoElementReference => Boolean(item));
             updateElementReferences(elementIndex, (value) => [...value, ...filtered]);
-            if (filtered.length) message.success(`已上传 ${filtered.length} 个元素资源`);
+            if (clipboard) message.success(`已读取 ${filtered.length} 个元素图片`);
+            else if (filtered.length) message.success(`已上传 ${filtered.length} 个元素资源`);
         } catch (error) {
+            if (clipboard) throw error;
             message.error(error instanceof Error ? error.message : "元素资源上传失败");
         } finally {
             hideLoading?.();
-        }
-    };
-
-    const addElementReferencesFromClipboard = async (elementIndex: number) => {
-        try {
-            const list = normalizeKlingElementList(effectiveConfig.videoElementList);
-            const current = list[elementIndex];
-            if (!current) return;
-            const items = await navigator.clipboard.read();
-            const blobs = await Promise.all(items.flatMap((item) => item.types.filter((type) => type.startsWith("image/")).map((type) => item.getType(type))));
-            if (!blobs.length) {
-                message.error("剪贴板里没有可读取的图片");
-                return;
-            }
-            const next = await Promise.all(blobs.slice(0, Math.max(0, 4 - current.references.length)).map(async (blob, index) => {
-                const image = await uploadImage(blob);
-                return { id: nanoid(), kind: "image" as const, name: `clipboard-element-${index + 1}.png`, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
-            }));
-            updateElementReferences(elementIndex, (value) => [...value, ...next]);
-            message.success(`已读取 ${next.length} 个元素图片`);
-        } catch {
-            message.error("剪贴板里没有可读取的图片");
         }
     };
 
@@ -361,234 +348,128 @@ export default function VideoPage() {
         updateElementReferences(elementIndex, (value) => moveListItem(value, index, offset));
     };
 
-    const addReferences = async (files?: FileList | null) => {
+    const addReferences = async (files?: FileList | null, paste?: { kind: "image" | "video" | "audio"; blobs: Blob[] }) => {
+        const epoch = studio.epoch;
         const selectedFiles = Array.from(files || []);
         const unsupported = isKlingWorkbench ? selectedFiles.filter((file) => (!file.type.startsWith("image/") || referenceImageLimit === 0) && (!file.type.startsWith("video/") || !klingAcceptsVideoReferences)) : selectedFiles.filter((file) => !file.type.startsWith("image/") && !file.type.startsWith("video/") && !isSupportedAudioFile(file));
         if (unsupported.length) message.warning(isKlingWorkbench ? `当前 Kling 模型仅支持${klingAcceptsVideoReferences ? "参考图和参考视频" : "参考图"}` : "已忽略不支持的参考素材，请使用图片、mp4/mov 视频或 mp3/wav 音频");
-        const imageFiles = selectedFiles.filter((file) => file.type.startsWith("image/") && file.size <= SEEDANCE_REFERENCE_LIMITS.imageMaxBytes).slice(0, Math.max(0, referenceImageLimit - references.length));
-        const videoFiles = isKlingWorkbench && !klingAcceptsVideoReferences ? [] : selectedFiles.filter((file) => file.type.startsWith("video/") && file.size <= referenceLimits.videoMaxBytes).slice(0, Math.max(0, videoReferenceLimit - videoReferences.length));
-        const audioFiles = isKlingWorkbench ? [] : selectedFiles.filter((file) => isSupportedAudioFile(file) && file.size <= SEEDANCE_REFERENCE_LIMITS.audioMaxBytes).slice(0, referenceLimits.audios - audioReferences.length);
-        if (selectedFiles.some((file) => file.type.startsWith("image/") && file.size > SEEDANCE_REFERENCE_LIMITS.imageMaxBytes)) message.warning("已忽略超过 30MB 的参考图");
-        if (selectedFiles.some((file) => file.type.startsWith("video/") && file.size > referenceLimits.videoMaxBytes)) message.warning(`已忽略超过 ${referenceLimits.videoMaxBytes / 1024 / 1024}MB 的参考视频`);
-        if (selectedFiles.some((file) => isSupportedAudioFile(file) && file.size > SEEDANCE_REFERENCE_LIMITS.audioMaxBytes)) message.warning("已忽略超过 15MB 的参考音频");
-        const hideLoading = imageFiles.length ? message.loading("正在上传参考图...", 0) : null;
+        const images = paste?.kind === "image" ? paste.blobs : selectedFiles.filter(file => file.type.startsWith("image/") && file.size <= SEEDANCE_REFERENCE_LIMITS.imageMaxBytes);
+        const videos = paste?.kind === "video" ? paste.blobs : selectedFiles.filter(file => file.type.startsWith("video/"));
+        const audios = paste?.kind === "audio" ? paste.blobs : selectedFiles.filter(isSupportedAudioFile);
+        const imageFiles = images.slice(0, Math.max(0, referenceImageLimit - references.length));
+        const videoFiles = !paste && isKlingWorkbench && !klingAcceptsVideoReferences ? [] : videos.filter(file => file.size <= referenceLimits.videoMaxBytes).slice(0, Math.max(0, videoReferenceLimit - videoReferences.length));
+        const audioFiles = !paste && isKlingWorkbench ? [] : audios.filter(file => file.size <= SEEDANCE_REFERENCE_LIMITS.audioMaxBytes).slice(0, referenceLimits.audios - audioReferences.length);
+        if (selectedFiles.some(file => file.type.startsWith("image/") && file.size > SEEDANCE_REFERENCE_LIMITS.imageMaxBytes)) message.warning("已忽略超过 30MB 的参考图");
+        if (videos.some(file => file.size > referenceLimits.videoMaxBytes)) message.warning("已忽略超过 " + referenceLimits.videoMaxBytes / 1024 / 1024 + "MB 的参考视频");
+        if (audios.some(file => file.size > SEEDANCE_REFERENCE_LIMITS.audioMaxBytes)) message.warning("已忽略超过 15MB 的参考音频");
+        const hideLoading = !paste && imageFiles.length ? message.loading("正在上传参考图...", 0) : null;
         try {
-            const nextReferences = await Promise.all(
-                imageFiles.map(async (file) => {
-                    const image = await uploadImage(file);
-                    return { id: nanoid(), name: file.name, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
-                }),
+            const [nextReferences, nextVideoReferences, uploadedAudioReferences] = await studio.all(
+                imageFiles.map((file, i) => studio.image(file, paste ? `clipboard-${i + 1}.png` : (file as File).name)),
+                videoFiles.map((file, i) => uploadMediaReference(file, "video", paste ? `clipboard-video-${i + 1}.mp4` : (file as File).name)),
+                audioFiles.map((file, i) => uploadMediaReference(file, "audio", paste ? `clipboard-audio-${i + 1}.mp3` : (file as File).name)),
             );
-            const nextVideoReferences = await Promise.all(
-                videoFiles.map(async (file) => {
-                    const video = await uploadMediaFile(file, "video-reference");
-                    return { id: nanoid(), name: file.name, type: video.mimeType, url: video.url, storageKey: video.storageKey, bytes: video.bytes, width: video.width, height: video.height, durationMs: video.durationMs };
-                }),
-            );
-            const uploadedAudioReferences = await Promise.all(audioFiles.map(async (file) => {
-                const audio = await uploadMediaFile(file, "audio-reference");
-                return { id: nanoid(), name: file.name, type: audio.mimeType, url: audio.url, storageKey: audio.storageKey, durationMs: audio.durationMs };
-            }));
-            const nextAudioReferences = autodl || magi2 ? uploadedAudioReferences : filterAudioReferencesByDuration(audioReferences, uploadedAudioReferences, referenceLimits, message.warning);
-            setReferences((value) => [...value, ...nextReferences].slice(0, referenceImageLimit));
-            setVideoReferences((value) => [...value, ...nextVideoReferences].slice(0, videoReferenceLimit));
-            setAudioReferences((value) => [...value, ...nextAudioReferences].slice(0, referenceLimits.audios));
-            if (nextReferences.length) message.success(`已上传 ${nextReferences.length} 张参考图`);
+            const nextAudioReferences = autodl || magi2 || (paste && paste.kind !== "audio") ? uploadedAudioReferences : filterAudioReferencesByDuration(audioReferences, uploadedAudioReferences, referenceLimits, message.warning);
+            if (!studio.commit(epoch, setCommitted, ...nextReferences, ...nextVideoReferences, ...uploadedAudioReferences)) return;
+            if (!paste || paste.kind === "image") setReferences((value) => [...value, ...nextReferences].slice(0, referenceImageLimit));
+            if (!paste || paste.kind === "video") setVideoReferences((value) => [...value, ...nextVideoReferences].slice(0, videoReferenceLimit));
+            if (!paste || paste.kind === "audio") setAudioReferences((value) => [...value, ...nextAudioReferences].slice(0, referenceLimits.audios));
+            if (paste) message.success("已读取 " + (paste.kind === "image" ? nextReferences.length + " 张参考图" : paste.kind === "video" ? nextVideoReferences.length + " 个参考视频" : nextAudioReferences.length + " 个参考音频"));
+            else if (nextReferences.length) message.success(`已上传 ${nextReferences.length} 张参考图`);
         } catch (error) {
+            if (paste) throw error;
             message.error(error instanceof Error ? error.message : "参考素材上传失败");
         } finally {
             hideLoading?.();
         }
     };
 
-    const uploadFrameReference = async (slot: "first" | "last", files?: FileList | null) => {
-        const file = Array.from(files || []).find((item) => item.type.startsWith("image/"));
-        if (!file) {
-            message.error("请选择首尾帧图片");
-            return;
-        }
-        if (file.size > SEEDANCE_REFERENCE_LIMITS.imageMaxBytes) {
-            message.warning("已忽略超过 30MB 的首尾帧图片");
-            return;
-        }
-        const hideLoading = message.loading(slot === "first" ? "正在上传首帧..." : "正在上传尾帧...", 0);
+    const uploadFrameReference = async (slot: "first" | "last", files?: FileList | null, paste?: Blob) => {
+        const epoch = studio.epoch;
+        const file = paste || Array.from(files || []).find((item) => item.type.startsWith("image/"));
+        if (!file) return void message.error("请选择首尾帧图片");
+        if (file.size > SEEDANCE_REFERENCE_LIMITS.imageMaxBytes) return void message.warning("已忽略超过 30MB 的首尾帧图片");
+        const hideLoading = message.loading((paste ? "正在读取" : "正在上传") + (slot === "first" ? "首帧..." : "尾帧..."), 0);
         try {
-            const image = await uploadImage(file);
-            const next = { id: nanoid(), name: file.name, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
+            const next = await studio.image(file, paste ? `clipboard-${slot}-frame.png` : (file as File).name);
+            if (!studio.commit(epoch, setCommitted, next)) return;
             slot === "first" ? setFirstFrame(next) : setLastFrame(next);
+            if (paste) message.success(slot === "first" ? "已读取首帧" : "已读取尾帧");
         } catch (error) {
+            if (paste) throw error;
             message.error(error instanceof Error ? error.message : "首尾帧上传失败");
         } finally {
             hideLoading();
         }
     };
 
+    const uploadMediaReference = async (file: Blob, kind: "video" | "audio", name: string) => {
+        const media = studio.uploaded(await uploadMediaFile(file, kind + "-reference", undefined, token, studio.session));
+        const ref = { id: nanoid(), name, type: media.mimeType, url: media.url, storageKey: media.storageKey, durationMs: media.durationMs };
+        return kind === "audio" ? ref : { ...ref, bytes: media.bytes, width: media.width, height: media.height };
+    };
+
     const uploadElementReferenceFile = async (file: File): Promise<VideoElementReference | null> => {
         if (file.type.startsWith("image/")) {
             if (file.size > SEEDANCE_REFERENCE_LIMITS.imageMaxBytes) return null;
-            const image = await uploadImage(file);
-            return { id: nanoid(), kind: "image", name: file.name, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
+            return { kind: "image", ...await studio.image(file, file.name) };
         }
-        if (file.type.startsWith("video/")) {
-            if (file.size > SEEDANCE_REFERENCE_LIMITS.videoMaxBytes) return null;
-            const video = await uploadMediaFile(file, "video-reference");
-            if (video.durationMs && (video.durationMs < 3000 || video.durationMs > 8000)) {
-                message.warning("已忽略不符合时长要求的元素视频：3-8 秒");
-                return null;
-            }
-            return { id: nanoid(), kind: "video", name: file.name, type: video.mimeType, url: video.url, storageKey: video.storageKey, bytes: video.bytes, width: video.width, height: video.height, durationMs: video.durationMs };
+        const video = file.type.startsWith("video/");
+        if (file.size > (video ? SEEDANCE_REFERENCE_LIMITS.videoMaxBytes : SEEDANCE_REFERENCE_LIMITS.audioMaxBytes)) return null;
+        const kind = video ? "video" : "audio";
+        const ref = await uploadMediaReference(file, kind, file.name);
+        if (ref.durationMs && (ref.durationMs < (video ? 3000 : 5000) || ref.durationMs > (video ? 8000 : 30000))) {
+            message.warning(video ? "已忽略不符合时长要求的元素视频：3-8 秒" : "已忽略不符合时长要求的元素音频：5-30 秒");
+            studio.discard(ref);
+            return null;
         }
-        if (isSupportedAudioFile(file)) {
-            if (file.size > SEEDANCE_REFERENCE_LIMITS.audioMaxBytes) return null;
-            const audio = await uploadMediaFile(file, "audio-reference");
-            if (audio.durationMs && (audio.durationMs < 5000 || audio.durationMs > 30000)) {
-                message.warning("已忽略不符合时长要求的元素音频：5-30 秒");
-                return null;
-            }
-            return { id: nanoid(), kind: "audio", name: file.name, type: audio.mimeType, url: audio.url, storageKey: audio.storageKey, durationMs: audio.durationMs };
-        }
-        return null;
+        return { kind, ...ref };
     };
 
-    const addReferencesFromClipboard = async () => {
-        if (!referenceImageLimit) {
-            message.warning("当前 Kling 模型不支持参考图");
-            return;
-        }
+    const addReferencesFromClipboard = async (kind: "image" | "video" | "audio" = "image", slot?: "first" | "last" | number) => {
+        const epoch = studio.epoch;
+        if (kind === "image" && slot === undefined && !referenceImageLimit) return void message.warning("当前 Kling 模型不支持参考图");
+        const empty = typeof slot === "number" ? "剪贴板里没有可读取的图片" : "剪切板里没有可读取的" + (kind === "image" ? "图片" : kind === "video" ? "视频" : "音频");
         try {
             const items = await navigator.clipboard.read();
-            const blobs = await Promise.all(items.flatMap((item) => item.types.filter((type) => type.startsWith("image/")).map((type) => item.getType(type))));
-            if (!blobs.length) {
-                message.error("剪切板里没有可读取的图片");
-                return;
-            }
-            const nextReferences = await Promise.all(
-                blobs.slice(0, Math.max(0, referenceImageLimit - references.length)).map(async (blob, index) => {
-                    const image = await uploadImage(blob);
-                    return { id: nanoid(), name: `clipboard-${index + 1}.png`, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
-                }),
-            );
-            setReferences((value) => [...value, ...nextReferences].slice(0, referenceImageLimit));
-            message.success(`已读取 ${nextReferences.length} 张参考图`);
+            const blobs = await Promise.all(items.flatMap(item => item.types.filter(type => type.startsWith(kind + "/")).map(type => item.getType(type))));
+            if (!blobs.length) return void message.error(empty);
+            if (epoch !== studio.epoch) return;
+            if (typeof slot === "number") return await addElementReferences(slot, null, blobs);
+            if (slot) return await uploadFrameReference(slot, null, blobs[0]);
+            await addReferences(null, { kind, blobs });
         } catch {
-            message.error("剪切板里没有可读取的图片");
+            message.error(empty);
         }
     };
 
-    const setFrameFromClipboard = async (slot: "first" | "last") => {
-        try {
-            const items = await navigator.clipboard.read();
-            const blobs = await Promise.all(items.flatMap((item) => item.types.filter((type) => type.startsWith("image/")).map((type) => item.getType(type))));
-            const blob = blobs[0];
-            if (!blob) {
-                message.error("剪切板里没有可读取的图片");
-                return;
-            }
-            if (blob.size > SEEDANCE_REFERENCE_LIMITS.imageMaxBytes) {
-                message.warning("已忽略超过 30MB 的首尾帧图片");
-                return;
-            }
-            const hideLoading = message.loading(slot === "first" ? "正在读取首帧..." : "正在读取尾帧...", 0);
-            try {
-                const image = await uploadImage(blob);
-                const next = { id: nanoid(), name: slot === "first" ? "clipboard-first-frame.png" : "clipboard-last-frame.png", type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
-                slot === "first" ? setFirstFrame(next) : setLastFrame(next);
-                message.success(slot === "first" ? "已读取首帧" : "已读取尾帧");
-            } finally {
-                hideLoading();
-            }
-        } catch {
-            message.error("剪切板里没有可读取的图片");
-        }
+    const deleteUnused = async (key: string | undefined, name: string, media = false) => {
+        if (!key) return;
+        const used = (item: GenerationLog | GenerationResult) => (media
+            ? [...item.videoReferences, ...item.audioReferences]
+            : [item.firstFrame, item.lastFrame, ...item.references]).some(file => file?.storageKey === key);
+        if (logs.some(used) || results.some(used)) return;
+        await studio.removeFile(key, media)?.catch(error => message.error(error instanceof Error ? error.message : name + "文件删除失败"));
     };
 
-    const addVideoReferencesFromClipboard = async () => {
-        try {
-            const items = await navigator.clipboard.read();
-            const blobs = await Promise.all(items.flatMap((item) => item.types.filter((type) => type.startsWith("video/")).map((type) => item.getType(type))));
-            if (!blobs.length) {
-                message.error("剪切板里没有可读取的视频");
-                return;
-            }
-            const usable = blobs.filter((blob) => blob.size <= referenceLimits.videoMaxBytes).slice(0, Math.max(0, videoReferenceLimit - videoReferences.length));
-            if (blobs.some((blob) => blob.size > referenceLimits.videoMaxBytes)) message.warning(`已忽略超过 ${referenceLimits.videoMaxBytes / 1024 / 1024}MB 的参考视频`);
-            const nextVideoReferences = await Promise.all(
-                usable.map(async (blob, index) => {
-                    const video = await uploadMediaFile(blob, "video-reference");
-                    return { id: nanoid(), name: `clipboard-video-${index + 1}.mp4`, type: video.mimeType, url: video.url, storageKey: video.storageKey, bytes: video.bytes, width: video.width, height: video.height, durationMs: video.durationMs };
-                }),
-            );
-            setVideoReferences((value) => [...value, ...nextVideoReferences].slice(0, videoReferenceLimit));
-            message.success(`已读取 ${nextVideoReferences.length} 个参考视频`);
-        } catch {
-            message.error("剪切板里没有可读取的视频");
-        }
+    const removeReference = (id: string) => {
+        setReferences(value => value.filter(ref => ref.id !== id));
+        return deleteUnused(references.find(ref => ref.id === id)?.storageKey, "参考图");
     };
 
-    const addAudioReferencesFromClipboard = async () => {
-        try {
-            const items = await navigator.clipboard.read();
-            const blobs = await Promise.all(items.flatMap((item) => item.types.filter((type) => type.startsWith("audio/")).map((type) => item.getType(type))));
-            if (!blobs.length) {
-                message.error("剪切板里没有可读取的音频");
-                return;
-            }
-            const usable = blobs.filter((blob) => blob.size <= SEEDANCE_REFERENCE_LIMITS.audioMaxBytes).slice(0, referenceLimits.audios - audioReferences.length);
-            if (blobs.some((blob) => blob.size > SEEDANCE_REFERENCE_LIMITS.audioMaxBytes)) message.warning("已忽略超过 15MB 的参考音频");
-            const uploadedAudioReferences = await Promise.all(usable.map(async (blob, index) => {
-                const audio = await uploadMediaFile(blob, "audio-reference");
-                return { id: nanoid(), name: `clipboard-audio-${index + 1}.mp3`, type: audio.mimeType, url: audio.url, storageKey: audio.storageKey, durationMs: audio.durationMs };
-            }));
-            const nextAudioReferences = autodl || magi2 ? uploadedAudioReferences : filterAudioReferencesByDuration(audioReferences, uploadedAudioReferences, referenceLimits, message.warning);
-            setAudioReferences((value) => [...value, ...nextAudioReferences].slice(0, referenceLimits.audios));
-            message.success(`已读取 ${nextAudioReferences.length} 个参考音频`);
-        } catch {
-            message.error("剪切板里没有可读取的音频");
-        }
-    };
-
-    const removeReference = async (id: string) => {
-        const reference = references.find((item) => item.id === id);
-        setReferences((value) => value.filter((ref) => ref.id !== id));
-        if (!reference?.storageKey || referenceUsedByGeneration(reference, logs, results)) return;
-        try {
-            await deleteStoredImages([reference.storageKey]);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "参考图文件删除失败");
-        }
-    };
-
-    const removeFrameReference = async (slot: "first" | "last") => {
-        const reference = slot === "first" ? firstFrame : lastFrame;
+    const removeFrameReference = (slot: "first" | "last") => {
         slot === "first" ? setFirstFrame(null) : setLastFrame(null);
-        if (!reference?.storageKey || referenceUsedByGeneration(reference, logs, results)) return;
-        try {
-            await deleteStoredImages([reference.storageKey]);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "首尾帧文件删除失败");
-        }
+        return deleteUnused((slot === "first" ? firstFrame : lastFrame)?.storageKey, "首尾帧");
     };
 
-    const removeVideoReference = async (id: string) => {
-        const reference = videoReferences.find((item) => item.id === id);
-        setVideoReferences((value) => value.filter((ref) => ref.id !== id));
-        if (!reference?.storageKey || mediaReferenceUsedByGeneration(reference.storageKey, logs, results)) return;
-        try {
-            await deleteStoredMedia([reference.storageKey]);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "参考视频文件删除失败");
-        }
+    const removeVideoReference = (id: string) => {
+        setVideoReferences(value => value.filter(ref => ref.id !== id));
+        return deleteUnused(videoReferences.find(ref => ref.id === id)?.storageKey, "参考视频", true);
     };
 
-    const removeAudioReference = async (id: string) => {
-        const reference = audioReferences.find((item) => item.id === id);
-        setAudioReferences((value) => value.filter((ref) => ref.id !== id));
-        if (!reference?.storageKey || mediaReferenceUsedByGeneration(reference.storageKey, logs, results)) return;
-        try {
-            await deleteStoredMedia([reference.storageKey]);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "参考音频文件删除失败");
-        }
+    const removeAudioReference = (id: string) => {
+        setAudioReferences(value => value.filter(ref => ref.id !== id));
+        return deleteUnused(audioReferences.find(ref => ref.id === id)?.storageKey, "参考音频", true);
     };
 
     const generate = async () => {
@@ -683,6 +564,7 @@ export default function VideoPage() {
             const task: VideoResponse = { id: clientTaskId, task_id: clientTaskId, model: snapshot.model, status: "queued", progress: 0, created_at: Date.now(), size: snapshot.config.size, seconds: snapshot.config.videoSeconds };
             return { ...buildLog({ prompt: snapshot.text, model: snapshot.model, config: snapshot.config, references: snapshot.references, firstFrame: snapshot.firstFrame, lastFrame: snapshot.lastFrame, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: 0, status: "生成中", task, taskCount: snapshot.taskCount, lastPolledAt: Date.now(), providerWorkflowRef: snapshot.workflowRef || undefined }), taskBackend: snapshot.workflowRef ? "workflow" : usesBackendVideoTasks(snapshot.config) ? "account" : undefined };
         });
+        const release = studio.hold([snapshot.firstFrame, snapshot.lastFrame, ...snapshot.references, ...snapshot.videoReferences, ...snapshot.audioReferences, ...(snapshot.config.videoElementList || []).flatMap(item => item.references || [])]);
         try {
             await Promise.all(pendingLogs.map((log) => logStore.setItem(log.id, serializeLog(log))));
             if (!active()) return;
@@ -708,6 +590,7 @@ export default function VideoPage() {
             else if (pendingLogs.some((log) => videoTaskRunsRef.current.get(log.id)?.controller.signal.aborted === false)) message.error("视频任务创建失败");
             if (failedCount) message.warning(`${failedCount} 个视频任务创建失败`);
         } finally {
+            release();
             if (!snapshot.workflowRef || workflowSubmissionRef.current === submissionId) setRunning(false);
         }
     };
@@ -769,6 +652,8 @@ export default function VideoPage() {
             const nextLog = { ...pendingLog, taskBackend: run.backend, task: { ...created.task, request_body: created.task.request_body || pendingLog.task?.request_body }, lastPolledAt: Date.now() };
             await saveGenerationLog(nextLog, active);
             if (!active()) throw signal.reason || new Error("登录状态已变化");
+            const files = [snapshot.firstFrame, snapshot.lastFrame, ...snapshot.references, ...snapshot.videoReferences, ...snapshot.audioReferences, ...(snapshot.config.videoElementList || []).flatMap(item => item.references || [])];
+            if (files.some(file => studio.has(file?.storageKey))) run.saving = persistVideoLog(nextLog).finally(studio.hold(files));
             setResults((value) => updateResultByLogId(value, pendingLog.id, { progress: created.task.progress, task: nextLog.task, taskLogId: nextLog.id, lastPolledAt: nextLog.lastPolledAt }));
             return nextLog;
         } catch (error) {
@@ -1034,6 +919,7 @@ export default function VideoPage() {
     };
 
     const createSession = () => {
+        studio.epoch++;
         setPrompt("");
         setNegativePrompt("");
         setReferences([]);
@@ -1048,15 +934,16 @@ export default function VideoPage() {
     };
 
     const deleteSelectedLogs = () => {
-        const selectedLogs = logs.filter((log) => selectedLogIds.includes(log.id));
-        const deleteKeys = new Set(selectedLogs.flatMap(videoLogDeleteKeys));
-        const deletedLogs = logs.filter((log) => selectedLogIds.includes(log.id) || videoLogDeleteKeys(log).some((key) => deleteKeys.has(key)));
-        const nextLogs = logs.filter((log) => !deletedLogs.some((deleted) => deleted.id === log.id));
-        const keys = disposableLogStorageKeys(deletedLogs, nextLogs, [firstFrame, lastFrame, ...references].filter((item): item is ReferenceImage => Boolean(item)), [...videoReferences, ...audioReferences], results);
+        const selected = new Set(selectedLogIds);
+        const deleteKeys = new Set(logs.filter(log => selected.has(log.id)).flatMap(videoLogDeleteKeys));
+        const deletedLogs = logs.filter(log => selected.has(log.id) || videoLogDeleteKeys(log).some(key => deleteKeys.has(key)));
+        const deletedIds = new Set(deletedLogs.map(log => log.id));
+        const nextLogs = logs.filter(log => !deletedIds.has(log.id));
+        const keys = disposableLogStorageKeys(deletedLogs, [...nextLogs, ...results, { firstFrame, lastFrame, references, videoReferences, audioReferences }]);
         setLogs(nextLogs);
         logsRef.current = nextLogs;
         deletedLogs.forEach((log) => videoTaskRunsRef.current.delete(log.id));
-        setResults((value) => value.filter((item) => !selectedLogIds.includes(item.id) && !selectedLogIds.includes(item.taskLogId || "") && !videoResultIdentityKeys(item).some((key) => deleteKeys.has(key))));
+        setResults((value) => value.filter((item) => !selected.has(item.id) && !selected.has(item.taskLogId || "") && !videoResultIdentityKeys(item).some((key) => deleteKeys.has(key))));
         void Promise.all([deleteBackendVideoTasks(deletedLogs), deleteAccountVideoLogs(deletedLogs), deleteStoredMedia(keys.media), deleteStoredImages(keys.images), ...deletedLogs.map((log) => logStore.removeItem(log.id))]).catch(() => undefined);
         if (previewLog && deletedLogs.some((log) => log.id === previewLog.id)) {
             setPreviewLog(null);
@@ -1076,7 +963,7 @@ export default function VideoPage() {
         if (!token) return;
         const ids = Array.from(new Set(items.flatMap(videoLogDeleteKeys)));
         if (!ids.length) return;
-        await deleteVideoGenerationLogs(token, ids).catch(() => undefined);
+        await studio.remove(inputs => deleteVideoGenerationLogs(token, ids, inputs)).catch(() => undefined);
     };
 
     const refreshLogs = async () => {
@@ -1121,6 +1008,8 @@ export default function VideoPage() {
 
     const persistVideoLog = async (log: GenerationLog) => {
         if (!token || !shouldSyncVideoLog(log)) return;
+        const saving = videoTaskRunsRef.current.get(log.id)?.saving;
+        if (saving) await saving;
         await saveVideoGenerationLogs(token, [serializeLog(log)]).catch(() => undefined);
     };
 
@@ -1260,7 +1149,7 @@ export default function VideoPage() {
                                 referenceVideoCount={videoReferences.length}
                                 referenceVideoSection={klingAcceptsVideoReferences ? <div className="space-y-2">
                                     <div className="flex flex-wrap gap-1">
-                                        <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={() => void addVideoReferencesFromClipboard()}>剪贴板</Button>
+                                        <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={() => void addReferencesFromClipboard("video")}>剪贴板</Button>
                                         <Button size="small" icon={<Upload className="size-3.5" />} onClick={() => fileInputRef.current?.click()}>上传</Button>
                                         <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => openAssetPicker("video")}>我的素材</Button>
                                     </div>
@@ -1290,7 +1179,7 @@ export default function VideoPage() {
                                 onUploadReferences={() => fileInputRef.current?.click()}
                                 onRemoveReference={(id) => void removeReference(id)}
                                 onMoveReference={(index, offset) => setReferences((value) => moveListItem(value, index, offset))}
-                                onPasteElementReferences={(index) => void addElementReferencesFromClipboard(index)}
+                                onPasteElementReferences={(index) => void addReferencesFromClipboard("image", index)}
                                 onUploadElementReferences={uploadElementReferences}
                                 onOpenElementAssetPicker={openElementAssetPicker}
                                 onRemoveElementReference={removeElementReference}
@@ -1323,9 +1212,9 @@ export default function VideoPage() {
                             onPastePrompt={() => void pastePromptFromClipboard()}
                             onClearPrompt={() => setPrompt("")}
                             onPasteReferences={() => void addReferencesFromClipboard()}
-                            onPasteFrame={(slot) => void setFrameFromClipboard(slot)}
-                            onPasteVideoReferences={() => void addVideoReferencesFromClipboard()}
-                            onPasteAudioReferences={() => void addAudioReferencesFromClipboard()}
+                            onPasteFrame={(slot) => void addReferencesFromClipboard("image", slot)}
+                            onPasteVideoReferences={() => void addReferencesFromClipboard("video")}
+                            onPasteAudioReferences={() => void addReferencesFromClipboard("audio")}
                             onUploadReferences={() => fileInputRef.current?.click()}
                             onUploadFrame={(slot) => (slot === "first" ? firstFrameInputRef.current?.click() : lastFrameInputRef.current?.click())}
                             onRemoveFrame={(slot) => void removeFrameReference(slot)}
@@ -1421,9 +1310,9 @@ export default function VideoPage() {
                             onPastePrompt={() => void pastePromptFromClipboard()}
                             onClearPrompt={() => setPrompt("")}
                             onPasteReferences={() => void addReferencesFromClipboard()}
-                            onPasteFrame={(slot) => void setFrameFromClipboard(slot)}
-                            onPasteVideoReferences={() => void addVideoReferencesFromClipboard()}
-                            onPasteAudioReferences={() => void addAudioReferencesFromClipboard()}
+                            onPasteFrame={(slot) => void addReferencesFromClipboard("image", slot)}
+                            onPasteVideoReferences={() => void addReferencesFromClipboard("video")}
+                            onPasteAudioReferences={() => void addReferencesFromClipboard("audio")}
                             onUploadReferences={() => fileInputRef.current?.click()}
                             onUploadFrame={(slot) => (slot === "first" ? firstFrameInputRef.current?.click() : lastFrameInputRef.current?.click())}
                             onRemoveFrame={(slot) => void removeFrameReference(slot)}
@@ -2678,64 +2567,29 @@ function videoResultIdentityKeys(result: GenerationResult) {
 }
 
 function videoLogDeleteKeys(log: GenerationLog) {
-    return Array.from(new Set([log.id, log.task?.id, log.task?.task_id, log.task?.video_id, log.video?.id].filter((key): key is string => Boolean(typeof key === "string" && key.trim())).map((key) => key.trim())));
+    return [log.id, log.task?.id, log.task?.task_id, log.task?.video_id, log.video?.id].map(id => typeof id === "string" ? id.trim() : "").filter(Boolean);
 }
 
 function videoLogScore(log: GenerationLog) {
     return (log.status === "已停止" ? 30 : log.status === "停止中" ? 20 : log.status === "成功" ? 4 : 0) + (log.video ? 4 : 0) + (log.video?.storageKey ? 2 : 0) + (log.task && !isLocalClientVideoTask(log.task) ? 2 : 0) + (log.errorDetail ? 1 : 0);
 }
 
-function referenceUsedByGeneration(reference: ReferenceImage, logs: GenerationLog[], results: GenerationResult[]) {
-    if (!reference.storageKey) return false;
-    return logs.some((log) => [log.firstFrame, log.lastFrame, ...log.references].some((item) => item?.storageKey === reference.storageKey)) || results.some((result) => [result.firstFrame, result.lastFrame, ...result.references].some((item) => item?.storageKey === reference.storageKey));
-}
+type VideoFiles = Pick<GenerationLog, "video" | "references" | "firstFrame" | "lastFrame" | "videoReferences" | "audioReferences">;
 
-function mediaReferenceUsedByGeneration(storageKey: string, logs: GenerationLog[], results: GenerationResult[]) {
-    return logs.some((log) => [...log.videoReferences, ...log.audioReferences].some((item) => item.storageKey === storageKey)) || results.some((result) => [...result.videoReferences, ...result.audioReferences].some((item) => item.storageKey === storageKey));
-}
-
-function generationLogStorageKeys(log: GenerationLog) {
-    return {
-        media: [log.video?.storageKey, ...log.videoReferences.map((item) => item.storageKey), ...log.audioReferences.map((item) => item.storageKey)].filter((key): key is string => Boolean(key)),
-        images: [log.firstFrame?.storageKey, log.lastFrame?.storageKey, ...log.references.map((image) => image.storageKey)].filter((key): key is string => Boolean(key)),
-    };
-}
-
-function disposableLogStorageKeys(deletedLogs: GenerationLog[], remainingLogs: GenerationLog[], currentReferences: ReferenceImage[], currentMediaReferences: Array<ReferenceVideo | ReferenceAudio>, results: GenerationResult[]) {
-    const deleted = deletedLogs.reduce(
-        (keys, log) => {
-            const next = generationLogStorageKeys(log);
-            next.media.forEach((key) => keys.media.add(key));
-            next.images.forEach((key) => keys.images.add(key));
-            return keys;
-        },
-        { media: new Set<string>(), images: new Set<string>() },
-    );
-    const retained = remainingLogs.reduce(
-        (keys, log) => {
-            const next = generationLogStorageKeys(log);
-            next.media.forEach((key) => keys.media.add(key));
-            next.images.forEach((key) => keys.images.add(key));
-            return keys;
-        },
-        { media: new Set<string>(), images: new Set<string>() },
-    );
-    currentReferences.forEach((reference) => {
-        if (reference.storageKey) retained.images.add(reference.storageKey);
-    });
-    currentMediaReferences.forEach((reference) => {
-        if (reference.storageKey) retained.media.add(reference.storageKey);
-    });
-    results.forEach((result) => {
-        if (result.video?.storageKey) retained.media.add(result.video.storageKey);
-        [...result.videoReferences, ...result.audioReferences].forEach((reference) => {
-            if (reference.storageKey) retained.media.add(reference.storageKey);
-        });
-        [result.firstFrame, result.lastFrame, ...result.references].forEach((reference) => {
-            if (reference?.storageKey) retained.images.add(reference.storageKey);
-        });
-    });
-    return { media: [...deleted.media].filter((key) => !retained.media.has(key)), images: [...deleted.images].filter((key) => !retained.images.has(key)) };
+function disposableLogStorageKeys(deleted: GenerationLog[], retained: VideoFiles[]) {
+    const media = new Set<string>(), images = new Set<string>();
+    for (const group of [deleted, retained]) {
+        const action = group === deleted ? "add" : "delete";
+        for (const log of group) {
+            if (log.video?.storageKey) media[action](log.video.storageKey);
+            for (const file of log.videoReferences) if (file.storageKey) media[action](file.storageKey);
+            for (const file of log.audioReferences) if (file.storageKey) media[action](file.storageKey);
+            if (log.firstFrame?.storageKey) images[action](log.firstFrame.storageKey);
+            if (log.lastFrame?.storageKey) images[action](log.lastFrame.storageKey);
+            for (const file of log.references) if (file?.storageKey) images[action](file.storageKey);
+        }
+    }
+    return { media: [...media], images: [...images] };
 }
 
 function updateResult(results: GenerationResult[], id: string, next: Partial<GenerationResult>) {

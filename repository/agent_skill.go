@@ -43,11 +43,17 @@ func GetAgentSkill(id string) (model.AgentSkill, bool, error) {
 }
 
 func SaveAgentSkill(item model.AgentSkill) (model.AgentSkill, error) {
-	db, err := DB()
-	if err != nil {
-		return item, err
-	}
-	return item, db.Save(&item).Error
+	err := mediaTx(item.OwnerUserID, func(tx *gorm.DB, refs map[string]string) error {
+		return saveSkill(tx, &item, refs)
+	})
+	return item, err
+}
+
+func saveSkill(tx *gorm.DB, item *model.AgentSkill, refs map[string]string) error {
+	raw, err := json.Marshal(map[string]string{"coverStorageKey": item.CoverStorageKey, "coverUrl": item.CoverURL})
+	if err != nil { return err }
+	refs["skill:"+item.ID] = string(raw)
+	return tx.Save(item).Error
 }
 
 func ListAgentSkillFiles(skillID string) ([]model.AgentSkillFile, error) {
@@ -74,11 +80,9 @@ func GetAgentSkillFile(skillID string, filePath string) (model.AgentSkillFile, b
 }
 
 func SaveAgentSkillPackage(item model.AgentSkill, files []model.AgentSkillFile) (model.AgentSkill, error) {
-	db, err := DB()
-	if err != nil {
-		return item, err
-	}
-	err = db.Transaction(func(tx *gorm.DB) error { return saveAgentSkillPackage(tx, &item, files) })
+	err := mediaTx(item.OwnerUserID, func(tx *gorm.DB, refs map[string]string) error {
+		return saveAgentSkillPackage(tx, &item, files, refs)
+	})
 	for _, file := range files {
 		if file.Kind == model.AgentSkillFileKindFile {
 			item.HasFiles = true
@@ -93,13 +97,9 @@ func InitializeAgentSkills(items []model.AgentSkill, files [][]model.AgentSkillF
 	if len(items) != len(files) {
 		return errors.New("Skill 与文件包数量不一致")
 	}
-	db, err := DB()
-	if err != nil {
-		return err
-	}
-	return db.Transaction(func(tx *gorm.DB) error {
+	return mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
 		for index := range items {
-			if err := saveAgentSkillPackage(tx, &items[index], files[index]); err != nil {
+			if err := saveAgentSkillPackage(tx, &items[index], files[index], refs); err != nil {
 				return err
 			}
 		}
@@ -108,23 +108,21 @@ func InitializeAgentSkills(items []model.AgentSkill, files [][]model.AgentSkillF
 }
 
 func DeleteUserAgentSkill(id string, userID string) error {
-	db, err := DB()
-	if err != nil {
-		return err
-	}
-	return db.Delete(&model.AgentSkill{}, "id = ? AND source = ? AND owner_user_id = ?", id, model.AgentSkillSourceUser, userID).Error
+	return mediaTx(userID, func(tx *gorm.DB, refs map[string]string) error {
+		r := tx.Delete(&model.AgentSkill{}, "id = ? AND source = ? AND owner_user_id = ?", id, model.AgentSkillSourceUser, userID)
+		if r.RowsAffected > 0 { refs["skill:"+id] = "" }
+		return r.Error
+	})
 }
 
 func DeleteSystemAgentSkill(id string) error {
-	db, err := DB()
-	if err != nil {
-		return err
-	}
-	return db.Transaction(func(tx *gorm.DB) error {
+	return mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
 		if err := tx.Delete(&model.AgentSkillFile{}, "skill_id = ?", id).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&model.AgentSkill{}, "id = ? AND source = ?", id, model.AgentSkillSourceSystem).Error
+		r := tx.Delete(&model.AgentSkill{}, "id = ? AND source = ?", id, model.AgentSkillSourceSystem)
+		if r.RowsAffected > 0 { refs["skill:"+id] = "" }
+		return r.Error
 	})
 }
 
@@ -146,8 +144,8 @@ func MarkAgentSkillsInitialized(current string) error {
 	return markAgentSkillsInitialized(db, current)
 }
 
-func saveAgentSkillPackage(db *gorm.DB, item *model.AgentSkill, files []model.AgentSkillFile) error {
-	if err := db.Save(item).Error; err != nil {
+func saveAgentSkillPackage(db *gorm.DB, item *model.AgentSkill, files []model.AgentSkillFile, refs map[string]string) error {
+	if err := saveSkill(db, item, refs); err != nil {
 		return err
 	}
 	if err := db.Delete(&model.AgentSkillFile{}, "skill_id = ?", item.ID).Error; err != nil {

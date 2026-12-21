@@ -56,13 +56,8 @@ func DeleteCurrentUserVideoGenerationLog(ctx context.Context, id string) error {
 	return repository.SoftDeleteVideoGenerationLog(user.ID, strings.TrimSpace(id), now())
 }
 
-func DeleteCurrentUserVideoGenerationLogs(ctx context.Context, ids []string) error {
-	user, ok := UserFromContext(ctx)
-	if !ok || user.ID == "" {
-		return errors.New("请先登录")
-	}
-	cleanupGenerationLogs()
-	return repository.SoftDeleteVideoGenerationLogs(user.ID, ids, now())
+func DeleteCurrentUserVideoGenerationLogs(ctx context.Context, ids []string, inputs *model.CanvasMedia) error {
+	return deleteStudioLogs(ctx, ids, inputs, repository.SoftDeleteVideoGenerationLogs)
 }
 
 func CurrentUserImageGenerationLogs(ctx context.Context) ([]json.RawMessage, error) {
@@ -109,13 +104,20 @@ func DeleteCurrentUserImageGenerationLog(ctx context.Context, id string) error {
 	return repository.SoftDeleteImageGenerationLog(user.ID, strings.TrimSpace(id), now())
 }
 
-func DeleteCurrentUserImageGenerationLogs(ctx context.Context, ids []string) error {
+func DeleteCurrentUserImageGenerationLogs(ctx context.Context, ids []string, inputs *model.CanvasMedia) error {
+	return deleteStudioLogs(ctx, ids, inputs, repository.SoftDeleteImageGenerationLogs)
+}
+
+func deleteStudioLogs(ctx context.Context, ids []string, inputs *model.CanvasMedia, drop func(string, []string, string, *model.CanvasMedia) error) error {
 	user, ok := UserFromContext(ctx)
-	if !ok || user.ID == "" {
-		return errors.New("请先登录")
-	}
+	if !ok || user.ID == "" { return errors.New("请先登录") }
 	cleanupGenerationLogs()
-	return repository.SoftDeleteImageGenerationLogs(user.ID, ids, now())
+	if inputs == nil { return drop(user.ID, ids, now(), nil) }
+	if !strings.HasPrefix(inputs.Session, "studio-") || len(inputs.Session)>64 || len(inputs.Held)==0 { return errors.New("创作台会话无效") }
+	inputs.Studio, inputs.Removed, inputs.Keep = true, nil, nil
+	if err := drop(user.ID, ids, now(), inputs); err != nil { return err }
+	if inputs.Watch { expireHistory("undo:"+user.ID+":"+inputs.Session, nil) }
+	return nil
 }
 
 func videoGenerationPayloads(logs []model.VideoGenerationLog) []json.RawMessage {

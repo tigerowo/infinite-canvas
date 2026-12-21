@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/tigerowo/infinite-canvas/model"
 	"github.com/tigerowo/infinite-canvas/service"
 )
 
@@ -16,9 +17,18 @@ func UserCanvasProjects(w http.ResponseWriter, r *http.Request) {
 	OK(w, projects)
 }
 
+func CanvasHistory(w http.ResponseWriter, r *http.Request) {
+	if err := service.WatchCanvasHistory(r.Context(), r.URL.Query().Get("session")); err != nil {
+		FailError(w, err)
+		return
+	}
+	OK(w, true)
+}
+
 func SaveUserCanvasProject(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Data json.RawMessage `json:"data"`
+		model.CanvasMedia
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil ||
 		len(request.Data) == 0 {
@@ -29,9 +39,14 @@ func SaveUserCanvasProject(w http.ResponseWriter, r *http.Request) {
 	project, err := service.SaveCurrentUserCanvasProject(
 		r.Context(),
 		request.Data,
+		&request.CanvasMedia,
 	)
 	if err != nil {
 		FailError(w, err)
+		return
+	}
+	if request.Session != "" {
+		OK(w, map[string]any{"project": project, "watch": request.Watch})
 		return
 	}
 	OK(w, project)

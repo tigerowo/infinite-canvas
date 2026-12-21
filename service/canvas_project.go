@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"sync"
+	"log"
 
 	"github.com/tigerowo/infinite-canvas/model"
 	"github.com/tigerowo/infinite-canvas/repository"
@@ -73,9 +75,46 @@ func CurrentUserCanvasProjects(
 	return canvasProjectData(projects), nil
 }
 
+var historyMu sync.Mutex
+var editors = map[string]<-chan struct{}{}
+
+func expireHistory(key string, previous <-chan struct{}) {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	if editors[key] != previous { return }
+	ticket := make(chan struct{})
+	editors[key] = ticket
+	var expire func()
+	expire = func() {
+		historyMu.Lock()
+		defer historyMu.Unlock()
+		if editors[key] != ticket { return }
+		if err := repository.UpdateStorageHistory(key); err != nil {
+			log.Print(err)
+			time.AfterFunc(5*time.Second, expire)
+			return
+		}
+		delete(editors, key)
+	}
+	time.AfterFunc(time.Minute, expire)
+}
+
+func WatchCanvasHistory(ctx context.Context, session string) error {
+	u, ok := UserFromContext(ctx)
+	if !ok || session == "" || len(session) > 64 { return errors.New("画布会话无效") }
+	key := "undo:"+u.ID+":"+session
+	historyMu.Lock()
+	editors[key] = ctx.Done()
+	historyMu.Unlock()
+	<-ctx.Done()
+	expireHistory(key, ctx.Done())
+	return nil
+}
+
 func SaveCurrentUserCanvasProject(
 	ctx context.Context,
 	raw json.RawMessage,
+	media *model.CanvasMedia,
 ) (json.RawMessage, error) {
 	user, ok := UserFromContext(ctx)
 	if !ok || user.ID == "" {
@@ -86,12 +125,18 @@ func SaveCurrentUserCanvasProject(
 	if err != nil {
 		return nil, err
 	}
-	saved, err := repository.SaveUserCanvasProject(project)
+	if len(media.Session) > 64 { return nil, errors.New("画布会话无效") }
+	saved, err := repository.SaveUserCanvasProject(project, media)
+	if errors.Is(err, repository.ErrMissingMedia) || errors.Is(err, repository.ErrMediaDeleting) { return nil, safeMessageError{message: err.Error()} }
+	if err == nil && media.Watch { expireHistory("undo:"+user.ID+":"+media.Session, nil) }
 	if err != nil {
 		return nil, err
 	}
 	if saved.DeletedAt != "" {
-		return nil, errors.New("画布项目已删除")
+		return nil, safeMessageError{message: "画布项目已删除"}
+	}
+	if media.Ack {
+		return json.Marshal(map[string]string{"updatedAt": saved.UpdatedAt})
 	}
 	return json.RawMessage(saved.ProjectData), nil
 }
@@ -115,6 +160,7 @@ func SyncCurrentUserCanvasProjects(
 	}
 
 	saved, err := repository.SaveUserCanvasProjects(user.ID, projects)
+	if errors.Is(err, repository.ErrMissingMedia) || errors.Is(err, repository.ErrMediaDeleting) { return nil, safeMessageError{message:err.Error()} }
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +169,7 @@ func SyncCurrentUserCanvasProjects(
 
 func DeleteCurrentUserCanvasProjects(
 	ctx context.Context,
-	projectIDs []string,
+	projectIDs []string, media model.CanvasMedia,
 ) error {
 	user, ok := UserFromContext(ctx)
 	if !ok || user.ID == "" {
@@ -134,7 +180,7 @@ func DeleteCurrentUserCanvasProjects(
 		if strings.TrimSpace(projectID) != "" {
 			return repository.SoftDeleteUserCanvasProjects(
 				user.ID,
-				projectIDs,
+				projectIDs, media,
 				time.Now().UTC().Format(time.RFC3339Nano),
 			)
 		}

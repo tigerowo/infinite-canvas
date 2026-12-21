@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 
+	"github.com/tigerowo/infinite-canvas/model"
 	"github.com/tigerowo/infinite-canvas/service"
 )
 
@@ -46,22 +48,7 @@ func DeleteUserVideoGenerationLog(w http.ResponseWriter, r *http.Request, id str
 }
 
 func DeleteUserVideoGenerationLogs(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		IDs []string `json:"ids"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		Fail(w, "删除历史记录参数无效")
-		return
-	}
-	if len(request.IDs) == 0 {
-		OK(w, map[string]bool{"deleted": true})
-		return
-	}
-	if err := service.DeleteCurrentUserVideoGenerationLogs(r.Context(), request.IDs); err != nil {
-		FailError(w, err)
-		return
-	}
-	OK(w, map[string]bool{"deleted": true})
+	deleteGenerationLogs(w, r, service.DeleteCurrentUserVideoGenerationLogs)
 }
 
 func UserImageGenerationLogs(w http.ResponseWriter, r *http.Request) {
@@ -102,8 +89,13 @@ func DeleteUserImageGenerationLog(w http.ResponseWriter, r *http.Request, id str
 }
 
 func DeleteUserImageGenerationLogs(w http.ResponseWriter, r *http.Request) {
+	deleteGenerationLogs(w, r, service.DeleteCurrentUserImageGenerationLogs)
+}
+
+func deleteGenerationLogs(w http.ResponseWriter, r *http.Request, drop func(context.Context, []string, *model.CanvasMedia) error) {
 	var request struct {
 		IDs []string `json:"ids"`
+		Inputs *model.CanvasMedia `json:"inputs"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		Fail(w, "删除历史记录参数无效")
@@ -113,7 +105,7 @@ func DeleteUserImageGenerationLogs(w http.ResponseWriter, r *http.Request) {
 		OK(w, map[string]bool{"deleted": true})
 		return
 	}
-	if err := service.DeleteCurrentUserImageGenerationLogs(r.Context(), request.IDs); err != nil {
+	if err := drop(r.Context(), request.IDs, request.Inputs); err != nil {
 		FailError(w, err)
 		return
 	}

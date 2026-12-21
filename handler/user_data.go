@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/tigerowo/infinite-canvas/model"
 	"github.com/tigerowo/infinite-canvas/service"
 )
 
@@ -35,6 +36,7 @@ func SaveUserModelConfig(w http.ResponseWriter, r *http.Request) {
 func DeleteUserCanvasProjects(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		IDs []string `json:"ids"`
+		model.CanvasMedia
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil ||
 		len(request.IDs) == 0 {
@@ -43,7 +45,7 @@ func DeleteUserCanvasProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := service.DeleteCurrentUserCanvasProjects(
 		r.Context(),
-		request.IDs,
+		request.IDs, request.CanvasMedia,
 	); err != nil {
 		Fail(w, err.Error())
 		return

@@ -9,7 +9,7 @@ import { useUserStore } from "@/stores/use-user-store";
 const DIRECT_STORAGE_KEY_PREFIX = "server:webdav:";
 const directCapabilities = new Map<string, "supported" | "unavailable">();
 const rangeCapabilities = new Map<string, "supported" | "unavailable">();
-const ensuredDirectories = new Set<string>();
+const ensuredDirectories = new Map<string, true | Promise<void>>();
 const mediaConfigs = new Map<string, { endpoint: string; authorization: string }>();
 const mediaConfigIds = new Map<string, string>();
 let serviceWorkerPromise: Promise<ServiceWorkerRegistration> | null = null;
@@ -51,7 +51,7 @@ export function createDirectWebDAVObjectKey(provider: UserWebDAVStorageProvider,
     return [provider.pathPrefix.replace(/^\/+|\/+$/g, "") || "canvas", owner, ...date, nanoid() + extension].join("/");
 }
 
-export async function persistDirectWebDAV(provider: UserWebDAVStorageProvider, blob: Blob, filename: string) {
+export async function persistDirectWebDAV(provider: UserWebDAVStorageProvider, blob: Blob, filename: string, studio?: string) {
     const { token, user } = useUserStore.getState();
     if (blob.type === "video/mp4" && !filename.endsWith(".mp4")) filename += ".mp4";
     const objectKey = createDirectWebDAVObjectKey(provider, filename, token && user ? user.id : "anonymous");
@@ -62,7 +62,7 @@ export async function persistDirectWebDAV(provider: UserWebDAVStorageProvider, b
         }
         try {
             const { registerDirectStorageObject } = await import("@/services/api/storage");
-            return await registerDirectStorageObject(token, { provider, objectKey, mimeType: blob.type || "application/octet-stream", bytes: blob.size });
+            return await registerDirectStorageObject(token, { studio, provider, objectKey, mimeType: blob.type || "application/octet-stream", bytes: blob.size });
         } catch (error) {
             await deleteDirectWebDAV(provider, objectKey).catch(() => undefined);
             throw error;
@@ -88,7 +88,7 @@ export async function deletePersistedDirectWebDAV(provider: UserWebDAVStoragePro
     const id = storageKey.slice("server:".length);
     const { deleteDirectStorageObjectRecord, getStorageObjectInfo } = await import("@/services/api/storage");
     const info = await getStorageObjectInfo(id).catch(() => null);
-    if (!info?.direct) return false;
+    if (!info?.direct || info.managedDelete) return false;
     try {
         await deleteDirectWebDAV(provider, info.objectKey);
         await deleteDirectStorageObjectRecord(token, id);
@@ -101,17 +101,23 @@ export async function deletePersistedDirectWebDAV(provider: UserWebDAVStoragePro
 
 async function uploadDirectWebDAV(provider: UserWebDAVStorageProvider, objectKey: string, blob: Blob) {
     const directory = objectKey.slice(0, objectKey.lastIndexOf("/"));
-    if (directory) await ensureDirectWebDAVDirectory(provider, directory);
-    const response = await directWebDAVFetch(provider, objectKey, {
-        method: "PUT",
-        headers: { "Content-Type": blob.type || "application/octet-stream" },
-        body: blob,
-    });
-    if (!response.ok) {
-        await response.body?.cancel();
-        throw webDAVResponseError(response, "WebDAV 上传失败");
+    for (let delay = 50; ; delay *= 2) {
+        try {
+            if (directory) await ensureDirectWebDAVDirectory(provider, directory, delay > 50);
+            const response = await directWebDAVFetch(provider, objectKey, {
+                method: "PUT",
+                headers: { "Content-Type": blob.type || "application/octet-stream" },
+                body: blob,
+            });
+            await response.body?.cancel();
+            if (response.ok) return;
+            throw webDAVResponseError(response, "WebDAV 上传失败");
+        } catch (error) {
+            const status = (error as { status?: number })?.status;
+            if (delay > 3200 || (status !== 423 && status !== 409 && status !== 404)) throw error;
+            await new Promise((resolve) => setTimeout(resolve, delay));
+        }
     }
-    await response.body?.cancel();
 }
 
 export async function deleteDirectWebDAV(provider: UserWebDAVStorageProvider, objectKey: string) {
@@ -162,20 +168,24 @@ async function directWebDAVFetch(provider: UserWebDAVStorageProvider, objectKey:
     }
 }
 
-async function ensureDirectWebDAVDirectory(provider: UserWebDAVStorageProvider, directory: string) {
+async function ensureDirectWebDAVDirectory(provider: UserWebDAVStorageProvider, directory: string, refresh = false) {
     const parts = directory.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
     let current = "";
     for (const part of parts) {
         current = current ? `${current}/${part}` : part;
         const cacheKey = `${providerKey(provider)}\n${current}`;
-        if (ensuredDirectories.has(cacheKey)) continue;
-        const response = await directWebDAVFetch(provider, current, { method: "MKCOL" });
-        if (!response.ok && !((response.status === 405 || response.status === 423) && (await directWebDAVDirectoryExists(provider, current)))) {
+        const cached = ensuredDirectories.get(cacheKey);
+        if (cached === true && !refresh) continue;
+        if (cached && cached !== true) { await cached; continue; }
+        const pending = directWebDAVFetch(provider, current, { method: "MKCOL" }).then(async response => {
             await response.body?.cancel();
-            throw webDAVResponseError(response, "WebDAV 创建目录失败");
-        }
-        await response.body?.cancel();
-        ensuredDirectories.add(cacheKey);
+            if (!response.ok && !([405, 423].includes(response.status) && await directWebDAVDirectoryExists(provider, current))) {
+                throw webDAVResponseError(response, "WebDAV 创建目录失败");
+            }
+        });
+        ensuredDirectories.set(cacheKey, pending);
+        try { await pending; ensuredDirectories.set(cacheKey, true); }
+        catch (error) { ensuredDirectories.delete(cacheKey); throw error; }
     }
 }
 

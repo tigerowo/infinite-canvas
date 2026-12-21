@@ -29,6 +29,7 @@ import (
 
 // UploadedStorageObject 上传存储对象返回结果。
 type UploadedStorageObject struct {
+	Studio string `json:"studio,omitempty"`
 	ID         string `json:"id"`
 	URL        string `json:"url"`
 	StorageKey string `json:"storageKey"`
@@ -37,6 +38,7 @@ type UploadedStorageObject struct {
 }
 
 type DirectStorageObjectInput struct {
+	Studio     string                     `json:"studio"`
 	Provider  StorageObjectProviderInput `json:"provider"`
 	ObjectKey string                     `json:"objectKey"`
 	MimeType  string                     `json:"mimeType"`
@@ -110,13 +112,8 @@ func HasActiveCloudStorage(ctx context.Context) (bool, error) {
 	if storage.AllowUserProvider {
 		user, ok := UserFromContext(ctx)
 		if ok && user.ID != "" {
-			config, found, err := repository.GetUserConfig(user.ID)
-			if err == nil && found {
-				for _, provider := range userStorageProvidersForOwner(config.StorageProvider, user.ID) {
-					if provider.Enabled && storageProviderConfigured(provider) {
-						return true, nil
-					}
-				}
+			for _, provider := range userStorageProvidersForOwner(user.ID) {
+				if provider.Enabled && storageProviderConfigured(provider) { return true, nil }
 			}
 		}
 	}
@@ -144,7 +141,9 @@ func PublicStorageConfig() (model.PublicStorageConfig, error) {
 
 // StorageObjectInfo 获取存储对象元数据。
 func StorageObjectInfo(id string) (model.StorageObject, error) {
-	return repository.GetStorageObject(id)
+	object, err := repository.GetStorageObject(id)
+	object.ManagedDelete = object.GCAt != nil
+	return object, err
 }
 
 // SaveCurrentUserStorageProvider 保存用户配置的存储提供商。
@@ -190,7 +189,7 @@ func SaveCurrentUserStorageProvider(ctx context.Context, incoming UserStoragePro
 
 // UploadStorageObject 上传对象到存储。
 func UploadStorageObject(ctx context.Context, filename string, contentType string, data []byte) (UploadedStorageObject, error) {
-	return UploadStorageObjectWithProvider(ctx, filename, contentType, data, nil)
+	return UploadStorageObjectWithProvider(ctx, filename, contentType, data, nil, "")
 }
 
 // UploadTemporaryFile 原样转发上传请求并返回临时下载地址。
@@ -225,7 +224,7 @@ func UploadTemporaryFile(ctx context.Context, body io.Reader, contentType string
 }
 
 // UploadStorageObjectWithProvider 上传对象到存储（可选用户自定义 Provider）。
-func UploadStorageObjectWithProvider(ctx context.Context, filename string, contentType string, data []byte, providerInput *StorageObjectProviderInput) (UploadedStorageObject, error) {
+func UploadStorageObjectWithProvider(ctx context.Context, filename string, contentType string, data []byte, providerInput *StorageObjectProviderInput, studio string) (UploadedStorageObject, error) {
 	settings, err := repository.GetSettings()
 	if err != nil {
 		return UploadedStorageObject{}, err
@@ -270,15 +269,9 @@ func UploadStorageObjectWithProvider(ctx context.Context, filename string, conte
 	object := model.StorageObject{
 		ID: objectID, ProviderID: provider.ID, Bucket: provider.Bucket, ObjectKey: objectKey, PublicURL: publicURL,
 		MimeType: contentType, Bytes: int64(len(data)), SHA256: payloadHash, CreatedBy: userID, CreatedAt: now(),
+		StorageTarget: storageTarget(provider),
 	}
-	if _, err := repository.SaveStorageObject(object); err != nil {
-		return UploadedStorageObject{}, err
-	}
-	url := "/api/files/" + objectID + "/content"
-	if publicURL != "" {
-		url = publicURL
-	}
-	return UploadedStorageObject{ID: objectID, URL: url, StorageKey: "server:" + objectID, Bytes: int64(len(data)), MimeType: contentType}, nil
+	return saveUpload(ctx, object, usingUserProvider, studio)
 }
 
 // RegisterDirectStorageObject 登记浏览器已直传至用户 WebDAV 的对象。
@@ -318,14 +311,56 @@ func RegisterDirectStorageObject(ctx context.Context, input DirectStorageObjectI
 	object := model.StorageObject{
 		ID: objectID, ProviderID: provider.ID, ObjectKey: objectKey, MimeType: contentType,
 		Bytes: input.Bytes, Direct: true, CreatedBy: user.ID, CreatedAt: now(),
+		StorageTarget: storageTarget(provider),
 	}
-	if _, err := repository.SaveStorageObject(object); err != nil {
-		return UploadedStorageObject{}, err
+	return saveUpload(ctx, object, true, input.Studio)
+}
+
+func saveUpload(ctx context.Context, object model.StorageObject, personal bool, studio string) (UploadedStorageObject, error) {
+	object.GCAt = storageGCAt(ctx, object, personal)
+	source := ""
+	if object.GCAt != nil && strings.HasPrefix(studio, "studio-") && len(studio) <= 64 {
+		source = "undo:"+object.CreatedBy+":"+studio
 	}
-	return UploadedStorageObject{
-		ID: objectID, URL: "/api/files/" + objectID + "/content?direct=1", StorageKey: "server:" + objectID,
-		Bytes: input.Bytes, MimeType: contentType,
-	}, nil
+	if _, err := repository.SaveStorageObject(object, source); err != nil { return UploadedStorageObject{}, err }
+	url := object.PublicURL
+	if url == "" { url = "/api/files/"+object.ID+"/content" }
+	if object.Direct { url += "?direct=1" }
+	result := UploadedStorageObject{ID: object.ID, URL: url, StorageKey: "server:"+object.ID, Bytes: object.Bytes, MimeType: object.MimeType}
+	if source != "" {
+		expireHistory(source, nil)
+		result.Studio = studio
+	}
+	return result, nil
+}
+
+func SaveStudioInputs(ctx context.Context, media *model.CanvasMedia) error {
+	u, ok := UserFromContext(ctx)
+	if !ok || u.ID == "" || !strings.HasPrefix(media.Session, "studio-") || len(media.Session)>64 {
+		return errors.New("创作台会话无效")
+	}
+	source := "undo:"+u.ID+":"+media.Session
+	if e := media.Elements; e != nil && (e.Client == "" || len(e.Client)>64 || len(e.Held)>12) { return errors.New("元素引用无效") }
+	if media.Held == nil && media.Elements == nil { return repository.UpdateStorageHistory(source) }
+	media.Studio, media.Keep = true, nil
+	if err := repository.UpdateStorageHistory(source, media); err != nil { return err }
+	if media.Watch { expireHistory(source, nil) }
+	return nil
+}
+
+func storageTarget(p model.StorageProvider) string {
+	id := p.ID
+	if p.OwnerUserID != "" { id = "" }
+	return providerSecureHash([]string{p.OwnerUserID, id, p.Type, p.Endpoint, p.Bucket, strconv.FormatBool(p.BucketInHost), p.Username})
+}
+
+func storageGCAt(ctx context.Context, object model.StorageObject, personal bool) *int64 {
+	u, ok := UserFromContext(ctx)
+	if !ok || u.ID == "" || u.Role == model.UserRoleGuest { return nil }
+	idle := int64(-1)
+	if !personal { return &idle }
+	if _, ok := findStorageProviderForObject(object, userStorageProvidersForOwner(u.ID)); !ok { return nil }
+	return &idle
 }
 
 // DeleteStorageObject 删除存储对象。
@@ -337,34 +372,118 @@ func DeleteStorageObject(ctx context.Context, id string, providerInput *StorageO
 		}
 		return err
 	}
-	if user, ok := UserFromContext(ctx); ok && object.CreatedBy != "" && object.CreatedBy != user.ID {
+	user, ok := UserFromContext(ctx)
+	if ok && object.CreatedBy != "" && object.CreatedBy != user.ID {
 		return errors.New("无权删除该对象")
 	}
-	settings, err := repository.GetSettings()
-	if err != nil {
-		return err
-	}
-	storage := normalizePrivateStorageSetting(settings.Private.Storage)
-	providers := storage.Providers
-	if object.CreatedBy != "" && object.CreatedBy != "anonymous" {
-		if config, found, loadErr := repository.GetUserConfig(object.CreatedBy); loadErr == nil && found {
-			providers = append(userStorageProvidersForOwner(config.StorageProvider, object.CreatedBy), providers...)
+	if object.GCAt != nil {
+		if !ok || user.ID != object.CreatedBy { return errors.New("无权删除该对象") }
+		if err := repository.QueueStorageDelete(id, user.ID); err != nil { return err }
+		if providerInput == nil { return nil }
+		if _, err := resolveStorageProvider(ctx, object, nil); err == nil { return nil }
+		p, err := resolveStorageProvider(ctx, object, providerInput)
+		if err != nil { return err }
+		db, err := repository.DB()
+		if err != nil { return err }
+		objects, _, err := repository.ClaimStorageDeletes(db, time.Now(), id, 1, nil)
+		if err != nil { return err }
+		if len(objects) == 0 {
+			current, e := repository.GetStorageObject(id)
+			if errors.Is(e,gorm.ErrRecordNotFound) { return nil }
+			if e != nil { return e }
+			if current.DeletedAt != "" { return errors.New("删除任务正在处理") }
+			return nil
 		}
+		return finishDelete(db, objects[0], deleteStorageObjectData(p, objects[0].ObjectKey))
 	}
-	if providerInput != nil && storage.AllowUserProvider {
-		providers = append([]model.StorageProvider{normalizeUserStorageProvider(*providerInput, ctx)}, providers...)
-	}
-	provider, ok := findStorageProviderForObject(object, providers)
-	if !ok {
-		return errors.New("对象存储配置不存在")
-	}
-	if err := deleteStorageObjectData(provider, object.ObjectKey); err != nil {
-		return err
-	}
+	provider, err := resolveStorageProvider(ctx, object, providerInput)
+	if err != nil { return err }
+	if err := deleteStorageObjectData(provider, object.ObjectKey); err != nil { return err }
 	return repository.DeleteStorageObjectRecord(id)
 }
 
-// DeleteDirectStorageObjectRecord 删除已由浏览器直接删除的 WebDAV 对象索引。
+func resolveStorageProvider(ctx context.Context, object model.StorageObject, providerInput *StorageObjectProviderInput) (model.StorageProvider, error) {
+	providers := userStorageProvidersForOwner(object.CreatedBy)
+	if providerInput == nil {
+		if p, ok := findStorageProviderForObject(object, providers); ok { return p, nil }
+		providers = nil
+	}
+	settings, err := repository.GetSettings()
+	if err != nil { return model.StorageProvider{}, err }
+	storage := normalizePrivateStorageSetting(settings.Private.Storage)
+	if providerInput != nil && storage.AllowUserProvider {
+		providers = append([]model.StorageProvider{normalizeUserStorageProvider(*providerInput, ctx)}, providers...)
+	}
+	if p, ok := findStorageProviderForObject(object, append(providers, storage.Providers...)); ok { return p, nil }
+	return model.StorageProvider{}, errors.New("对象存储配置不存在")
+}
+
+func RunStorageDeletes() {
+	db, err := repository.DB()
+	if err != nil { log.Print(err); return }
+	for {
+		keys, err := repository.RecoverStorageDeletes(db)
+		if err != nil { log.Print(err); time.Sleep(5*time.Second); continue }
+		for _, key := range keys { expireHistory(key, nil) }
+		break
+	}
+	finished := make(chan model.StorageObject, 4)
+	var batch, done []model.StorageObject
+	providers := make(map[string]model.StorageProvider)
+	active := 0
+	for {
+		for active == cap(finished) || len(finished) > 0 {
+			if o := <-finished; o.ID != "" { done = append(done, o) }
+			active--
+		}
+		if len(batch) == 0 {
+			var wait time.Duration
+			batch, wait, err = repository.ClaimStorageDeletes(db, time.Now(), "", 2*cap(finished)-active, done)
+			if err != nil { batch = nil; log.Print(err); time.Sleep(5*time.Second); continue }
+			done = done[:0]
+			clear(providers)
+			if len(batch) == 0 {
+				var timer <-chan time.Time
+				if wait >= 0 { timer = time.After(wait) }
+				select { case <-repository.StorageWake: case <-timer: }
+				continue
+			}
+		}
+		o := batch[0]
+		batch = batch[1:]
+		active++
+		p, ok := providers[o.StorageTarget]
+		var err error
+		if !ok {
+			p, err = resolveStorageProvider(context.Background(), o, nil)
+			if err == nil && o.StorageTarget != "" { providers[o.StorageTarget] = p }
+		}
+		run := func() {
+			if err == nil { err = deleteStorageObjectData(p, o.ObjectKey) }
+			if err != nil { finishDelete(db, o, err); o.ID = "" }
+			finished <- o
+			repository.WakeStorage()
+		}
+		if p.Type == model.StorageProviderTypeS3 { go run() } else { run() }
+	}
+}
+
+func finishDelete(db *gorm.DB, o model.StorageObject, err error) error {
+	var retry int64
+	if err != nil {
+		delay := [...]time.Duration{5*time.Second, time.Minute, 5*time.Minute}[min(o.Attempts, 2)]
+		retry = time.Now().Add(delay).UnixMilli()
+		log.Printf("storage delete %s retry in %s: %v", o.ID, delay, err)
+	}
+	for {
+		if e := repository.FinishStorageDelete(db, retry, o); e == nil { break } else { log.Print(e) }
+		time.Sleep(5*time.Second)
+	}
+	if retry != 0 { repository.WakeStorage() }
+	return err
+}
+
+// DeleteDirectStorageObjectRecord 托管文件交给后台，浏览器已自行删除的文件仅移除索引。
 func DeleteDirectStorageObjectRecord(ctx context.Context, id string) error {
 	object, err := repository.GetStorageObject(id)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -377,6 +496,7 @@ func DeleteDirectStorageObjectRecord(ctx context.Context, id string) error {
 	if !ok || user.ID == "" || object.CreatedBy != user.ID || !object.Direct {
 		return errors.New("无权删除该对象记录")
 	}
+	if object.GCAt != nil { return repository.QueueStorageDelete(id, user.ID) }
 	return repository.DeleteStorageObjectRecord(id)
 }
 
@@ -520,16 +640,7 @@ func DownloadStorageObject(id string, rangeHeader string) (DownloadedStorageObje
 		return DownloadedStorageObject{}, err
 	}
 
-	providers := []model.StorageProvider{}
-	if object.CreatedBy != "" && object.CreatedBy != "anonymous" {
-		if config, found, loadErr := repository.GetUserConfig(object.CreatedBy); loadErr == nil && found {
-			providers = append(providers, userStorageProvidersForOwner(config.StorageProvider, object.CreatedBy)...)
-		}
-	}
-	if settings, loadErr := repository.GetSettings(); loadErr == nil {
-		providers = append(providers, normalizePrivateStorageSetting(settings.Private.Storage).Providers...)
-	}
-	if provider, ok := findStorageProviderForObject(object, providers); ok && storageProviderConfigured(provider) {
+	if provider, loadErr := resolveStorageProvider(context.Background(), object, nil); loadErr == nil {
 		var stream storageObjectStream
 		var readErr error
 		switch provider.Type {
@@ -906,8 +1017,11 @@ func normalizeUserStorageProviderForOwner(input StorageObjectProviderInput, owne
 	})
 }
 
-func userStorageProvidersForOwner(raw string, owner string) []model.StorageProvider {
-	inputs := readUserStorageProviders(raw)
+func userStorageProvidersForOwner(owner string) []model.StorageProvider {
+	if owner == "" || owner == "anonymous" { return nil }
+	config, found, err := repository.GetUserConfig(owner, "storage_provider")
+	if err != nil || !found { return nil }
+	inputs := readUserStorageProviders(config.StorageProvider)
 	providers := make([]model.StorageProvider, 0, 2)
 	if inputs.S3 != nil {
 		input := *inputs.S3
@@ -932,14 +1046,13 @@ func validateUserStorageProviderTypes(providers UserStorageProviders) error {
 }
 
 func findStorageProviderForObject(object model.StorageObject, providers []model.StorageProvider) (model.StorageProvider, bool) {
+	if object.ProviderID == "" { return model.StorageProvider{}, false }
 	for _, provider := range providers {
-		if object.ProviderID != "" && provider.ID == object.ProviderID {
+		if !storageProviderConfigured(provider) { continue }
+		if object.StorageTarget == "" {
+			if provider.ID == object.ProviderID && object.Bucket == provider.Bucket { return provider, true }
+		} else if object.StorageTarget == storageTarget(provider) {
 			return provider, true
-		}
-		if object.Bucket != "" && provider.Bucket == object.Bucket {
-			if object.PublicURL == "" || provider.PublicBaseURL == "" || strings.HasPrefix(object.PublicURL, strings.TrimRight(provider.PublicBaseURL, "/")+"/") {
-				return provider, true
-			}
 		}
 	}
 	return model.StorageProvider{}, false

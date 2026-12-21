@@ -1,6 +1,8 @@
 package service
 
 import (
+	"encoding/xml"
+	"io"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,9 +13,16 @@ import (
 
 	"github.com/studio-b12/gowebdav"
 	"github.com/tigerowo/infinite-canvas/model"
+	"golang.org/x/sync/singleflight"
 )
 
-func newWebDAVClient(provider model.StorageProvider) (*gowebdav.Client, error) {
+type webDAVClient struct {
+    *gowebdav.Client
+    root string
+    transport http.RoundTripper
+}
+
+func newWebDAVClient(provider model.StorageProvider) (*webDAVClient, error) {
 	parsed, err := url.Parse(strings.TrimSpace(provider.Endpoint))
 	if err != nil || parsed.Host == "" {
 		return nil, errors.New("WebDAV 地址无效")
@@ -34,7 +43,7 @@ func newWebDAVClient(provider model.StorageProvider) (*gowebdav.Client, error) {
 	}
 	client.SetTransport(transport)
 	client.SetTimeout(5 * time.Minute)
-	return client, nil
+	return &webDAVClient{client, root, transport}, nil
 }
 
 func cleanStoragePath(value string) (string, error) {
@@ -47,6 +56,8 @@ func cleanStoragePath(value string) (string, error) {
 	return strings.Join(parts, "/"), nil
 }
 
+var webDAVMkdir singleflight.Group
+
 func putWebDAVObject(provider model.StorageProvider, objectKey string, data []byte) error {
 	client, err := newWebDAVClient(provider)
 	if err != nil {
@@ -56,10 +67,14 @@ func putWebDAVObject(provider model.StorageProvider, objectKey string, data []by
 	if err != nil {
 		return err
 	}
-	if err := client.MkdirAll(path.Dir(remotePath), 0o755); err != nil {
-		return err
-	}
-	return client.Write(remotePath, data, 0o644)
+    dir := path.Dir(remotePath)
+    key := fmt.Sprintf("%q:%q:%q:%t:%q", client.root, provider.Username, provider.Password, provider.AllowPrivateNetwork, dir)
+    for delay := 50*time.Millisecond; ; delay *= 2 {
+        ready, err, _ := webDAVMkdir.Do(key, func() (any, error) { return client, client.MkdirAll(dir, 0o755) })
+        if err == nil { err = ready.(*webDAVClient).Write(remotePath, data, 0o644) }
+        if !gowebdav.IsErrCode(err, http.StatusLocked) || delay > 3200*time.Millisecond { return err }
+        time.Sleep(delay)
+    }
 }
 
 func getWebDAVObjectStream(provider model.StorageProvider, objectKey string, size int64, rangeHeader string) (storageObjectStream, error) {
@@ -96,7 +111,7 @@ func deleteWebDAVObject(provider model.StorageProvider, objectKey string) error 
 	if err != nil {
 		return err
 	}
-	if err := client.Remove(remotePath); err != nil && !gowebdav.IsErrNotFound(err) {
+	if err := client.Remove(remotePath); err != nil {
 		return err
 	}
 
@@ -104,16 +119,54 @@ func deleteWebDAVObject(provider model.StorageProvider, objectKey string) error 
 	if err != nil {
 		return err
 	}
-	for directory := path.Dir(remotePath); directory != root && strings.HasPrefix(directory, root+"/"); directory = path.Dir(directory) {
+	for directory := path.Dir(remotePath); strings.HasPrefix(directory, root+"/"); directory = path.Dir(directory) {
 		items, err := client.ReadDir(directory)
-		if err != nil || len(items) != 0 {
-			break
-		}
-		if err := client.Remove(directory); err != nil {
+		if err != nil || len(items) != 0 || !client.removeEmptyDirectory(provider, directory) {
 			break
 		}
 	}
 	return nil
+}
+
+// WebDAV DELETE 会递归删除目录。先独占，再确认目录里只有自身，最后带锁令牌删除。
+func (c *webDAVClient) removeEmptyDirectory(p model.StorageProvider, directory string) bool {
+    target := gowebdav.PathEscape(gowebdav.Join(c.root, directory+"/"))
+    h := http.Client{Transport:c.transport, Timeout:3*time.Second,
+        CheckRedirect:func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+    send := func(method, body string, headers http.Header) (*http.Response, error) {
+        req, err := http.NewRequest(method,target,strings.NewReader(body))
+        if err != nil {return nil,err}
+        req.Header = headers
+        req.SetBasicAuth(p.Username,p.Password)
+        return h.Do(req)
+    }
+    const lock = `<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>`
+    res, err := send("LOCK",lock,http.Header{"Content-Type":{"application/xml"},"Depth":{"infinity"},"If-Match":{"*"},"Timeout":{"Second-5"}})
+    if err!=nil {return false}
+    res.Body.Close()
+    token:=res.Header.Get("Lock-Token")
+    if len(token)<3 || token[0]!='<' || token[len(token)-1]!='>' || strings.ContainsAny(token[1:len(token)-1],"<> ()") {return false}
+    defer func(){
+        if r,err:=send("UNLOCK","",http.Header{"Lock-Token":{token}}); err==nil{r.Body.Close()}
+    }()
+    if res.StatusCode!=http.StatusOK {return false}
+    res,err=send("PROPFIND",`<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>`,http.Header{"Depth":{"1"},"Content-Type":{"application/xml"}})
+    if err!=nil {return false}
+    defer res.Body.Close()
+    var list struct {
+        XMLName xml.Name `xml:"DAV: multistatus"`
+        Items []struct {
+            Href string `xml:"href"`
+            Collection *struct{} `xml:"propstat>prop>resourcetype>collection"`
+        } `xml:"response"`
+    }
+    if res.StatusCode!=207 || xml.NewDecoder(io.LimitReader(res.Body,65536)).Decode(&list)!=nil || len(list.Items)!=1 || list.Items[0].Collection==nil {return false}
+    self,err:=url.Parse(list.Items[0].Href)
+    if err!=nil || path.Clean(self.Path)!=path.Clean(res.Request.URL.Path) {return false}
+    res,err=send("DELETE","",http.Header{"If":{"("+token+")"}})
+    if err!=nil{return false}
+    res.Body.Close()
+    return res.StatusCode==204 || res.StatusCode==200
 }
 
 func measureWebDAVProvider(provider model.StorageProvider) (int64, error) {
@@ -125,7 +178,7 @@ func measureWebDAVProvider(provider model.StorageProvider) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	bytes, err := measureWebDAVDirectory(client, root)
+	bytes, err := measureWebDAVDirectory(client.Client, root)
 	if gowebdav.IsErrNotFound(err) {
 		return 0, nil
 	}
