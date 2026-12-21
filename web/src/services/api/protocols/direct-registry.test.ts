@@ -5,12 +5,9 @@ import { collectHTTPURLs, normalizeDirectStatus, readDirectError } from "./share
 
 // Expectations are taken from direct-ai.ts at a27f046, before protocol extraction.
 test("direct protocols preserve polling paths and task ID precedence", () => {
-    assert.deepEqual(Object.keys(directProtocolAdapters).sort(), ["apimart", "ark", "autodl", "kie"]);
-    assert.equal(directProtocolAdapters.kie.pollPath("task/a b?"), "/jobs/recordInfo?taskId=task%2Fa%20b%3F");
+    assert.deepEqual(Object.keys(directProtocolAdapters).sort(), ["apimart", "ark", "autodl", "tokendance"]);
     assert.equal(directProtocolAdapters.apimart.pollPath("task/a b?"), "/tasks/task%2Fa%20b%3F?language=zh");
     assert.equal(directProtocolAdapters.ark.pollPath("task/a b?"), "/contents/generations/tasks/task%2Fa%20b%3F");
-    assert.equal(directProtocolAdapters.kie.readTaskId({ data: { taskId: " kie-task ", task_id: "ignored" } }), "kie-task");
-    assert.equal(directProtocolAdapters.kie.readTaskId({ data: { taskId: 123, id: "ignored" } }), "");
     assert.equal(directProtocolAdapters.apimart.readTaskId({ data: [{ task_id: " array-task ", id: "ignored" }] }), "array-task");
     assert.equal(directProtocolAdapters.apimart.readTaskId({ data: { task_id: " task-id ", id: "fallback" } }), "task-id");
     assert.equal(directProtocolAdapters.apimart.readTaskId({ data: { task_id: " ", id: " fallback " } }), "fallback");
@@ -19,7 +16,6 @@ test("direct protocols preserve polling paths and task ID precedence", () => {
 });
 
 test("created video status retains provider-specific behavior", () => {
-    assert.equal(directProtocolAdapters.kie.readCreatedVideoStatus({ data: [{ status: "failed" }] }), "processing");
     assert.equal(directProtocolAdapters.apimart.readCreatedVideoStatus({ data: [{ status: "success" }] }), "completed");
     assert.equal(directProtocolAdapters.apimart.readCreatedVideoStatus({ data: [{ status: "cancelled" }] }), "failed");
     assert.equal(directProtocolAdapters.apimart.readCreatedVideoStatus({ data: { status: "completed" } }), "processing");
@@ -35,53 +31,33 @@ test("APIMart synchronous images keep URL order, nesting and deduplication", () 
     assert.deepEqual(directProtocolAdapters.apimart.readCreatedImageURLs?.(payload), [
         "https://media.example/one.png", "https://media.example/two.png",
     ]);
-    assert.deepEqual(directProtocolAdapters.kie.readCreatedImageURLs?.(payload) || [], []);
     assert.deepEqual(directProtocolAdapters.apimart.readCreatedImageURLs?.({ data: { url: "https://media.example/one.png" } }), []);
 });
 
 test("image polling keeps status aliases, result shapes and failure precedence", () => {
     const result = { resultUrls: ["https://media.example/one.png", "https://media.example/two.png", "https://media.example/one.png"] };
-    assert.deepEqual(directProtocolAdapters.kie.readImagePoll({ data: { state: "success", resultJson: JSON.stringify(result) } }), {
-        urls: ["https://media.example/one.png", "https://media.example/two.png"], done: true, error: "",
-    });
     assert.deepEqual(directProtocolAdapters.apimart.readImagePoll({ data: { result } }), {
         urls: ["https://media.example/one.png", "https://media.example/two.png"], done: true, error: "",
-    });
-    assert.deepEqual(directProtocolAdapters.kie.readImagePoll({ code: 500, msg: "outer", data: { state: "failed", failMsg: "specific", failCode: "code" } }), {
-        urls: [], done: false, error: "specific",
     });
     assert.deepEqual(directProtocolAdapters.apimart.readImagePoll({ code: 500, msg: "outer", data: { status: "failed", error: { message: "specific" } } }), {
         urls: [], done: false, error: "specific",
     });
-    for (const provider of ["kie", "apimart"] as const) {
-        for (const [status, expected] of [["success", "completed"], ["succeeded", "completed"], ["completed", "completed"], ["fail", "failed"], ["failed", "failed"], ["cancelled", "failed"], ["canceled", "failed"], ["queued", "processing"], ["", "processing"]] as const) {
-            const data = provider === "kie" ? { state: status } : { status };
-            assert.deepEqual(directProtocolAdapters[provider].readImagePoll({ data }), {
-                urls: [], done: expected === "completed", error: expected === "failed" ? "图片生成失败" : "",
-            }, `${provider}: ${status}`);
-        }
+    for (const [status, expected] of [["success", "completed"], ["succeeded", "completed"], ["completed", "completed"], ["fail", "failed"], ["failed", "failed"], ["cancelled", "failed"], ["canceled", "failed"], ["queued", "processing"], ["", "processing"]] as const) {
+        assert.deepEqual(directProtocolAdapters.apimart.readImagePoll({ data: { status } }), {
+            urls: [], done: expected === "completed", error: expected === "failed" ? "图片生成失败" : "",
+        }, status);
     }
 });
 
 test("video polling preserves result URL, progress types and error precedence", () => {
-    assert.deepEqual(directProtocolAdapters.kie.readVideoPoll({ data: {
-        taskId: " remote ", state: "succeeded", progress: "25.5",
-        resultJson: '{"resultUrls":["https://media.example/first.mp4","https://media.example/second.mp4"]}',
-    } }, "local", "model-x"), {
-        id: "remote", task_id: "remote", status: "completed", progress: 25.5,
-        video_url: "https://media.example/first.mp4", url: "https://media.example/first.mp4", model: "model-x",
-    });
     assert.deepEqual(directProtocolAdapters.apimart.readVideoPoll({ data: {
         id: " remote ", status: "cancelled", progress: "not-a-number", error: { message: " rejected " },
     } }, "local", "model-x"), {
         id: "remote", task_id: "remote", status: "failed", progress: undefined, error: { message: "rejected" }, model: "model-x",
     });
-    for (const provider of ["kie", "apimart"] as const) {
-        assert.deepEqual(directProtocolAdapters[provider].readVideoPoll({}, "fallback", "model-x"), {
-            id: "fallback", task_id: "fallback", status: "processing", progress: undefined, model: "model-x",
-        });
-    }
-    assert.equal(directProtocolAdapters.kie.readVideoPoll({ data: { failMsg: "first", failCode: "second" }, error: { message: "outer" } }, "id", "model").error?.message, "first");
+    assert.deepEqual(directProtocolAdapters.apimart.readVideoPoll({}, "fallback", "model-x"), {
+        id: "fallback", task_id: "fallback", status: "processing", progress: undefined, model: "model-x",
+    });
     assert.deepEqual(directProtocolAdapters.ark.readVideoPoll({ id: "ark-task", status: "succeeded", content: { video_url: "https://media.example/ark.mp4" } }, "fallback", "seedance"), {
         id: "ark-task", task_id: "ark-task", status: "completed", video_url: "https://media.example/ark.mp4", url: "https://media.example/ark.mp4", model: "seedance",
     });
@@ -120,7 +96,6 @@ test("AutoDL uses raw token and polls the workflow result endpoint without addin
         assert.equal(protocol.pollURL?.(base, "task/a b?"), "https://autodl.art/api/v1/comfyui/comfyui_workflow/result/task%2Fa%20b%3F");
     }
     assert.equal(protocol.pollURL?.("https://proxy.example/autodl", "task"), "https://proxy.example/autodl/api/v1/comfyui/comfyui_workflow/result/task");
-    assert.equal(directProtocolAdapters.kie.rawAuthorization, undefined);
     assert.equal(directProtocolAdapters.apimart.rawAuthorization, undefined);
 });
 

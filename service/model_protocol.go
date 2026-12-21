@@ -13,7 +13,6 @@ const (
 	ModelChannelProtocolOpenAI   = "openai"
 	ModelChannelProtocolGrok2API = "grok2api"
 	ModelChannelProtocolAPIMart  = "apimart"
-	ModelChannelProtocolKIE      = "kie"
 	ModelChannelProtocolAutoDL   = "autodl"
 	ModelChannelProtocolArk      = "ark"
 	ModelChannelProtocolTokenDance = "tokendance"
@@ -32,7 +31,7 @@ type modelProtocolRule struct {
 }
 
 var modelProtocolRegistry map[string]modelProtocolAdapter
-var modelProtocolIDs = []string{ModelChannelProtocolOpenAI, ModelChannelProtocolGemini, ModelChannelProtocolGrok2API, ModelChannelProtocolMiniMax, ModelChannelProtocolAPIMart, ModelChannelProtocolKIE, ModelChannelProtocolMiMo, ModelChannelProtocolAutoDL, ModelChannelProtocolArk, ModelChannelProtocolTokenDance, ModelChannelProtocolUCloud}
+var modelProtocolIDs = []string{ModelChannelProtocolOpenAI, ModelChannelProtocolGemini, ModelChannelProtocolGrok2API, ModelChannelProtocolMiniMax, ModelChannelProtocolAPIMart, ModelChannelProtocolMiMo, ModelChannelProtocolAutoDL, ModelChannelProtocolArk, ModelChannelProtocolTokenDance, ModelChannelProtocolUCloud}
 
 func init() {
 	compatible := modelProtocolAdapter{
@@ -106,13 +105,6 @@ func init() {
 	mimo.testModel = testMiMoTTSChannelModel
 	modelProtocolRegistry[ModelChannelProtocolMiMo] = mimo
 
-	kie := compatible
-	kie.models = func(model.ModelChannel) ([]string, error) {
-		result := kieMarketModels()
-		sort.Strings(result)
-		return result, nil
-	}
-	modelProtocolRegistry[ModelChannelProtocolKIE] = kie
 	autodl := compatible
 	autodl.buildURL = func(channel model.ModelChannel, path string) string {
 		return BuildAutoDLURL(channel.BaseURL, path)
@@ -155,7 +147,6 @@ var modelDiscoveryRules = []modelProtocolRule{
 	{ModelChannelProtocolMiniMax, func(channel model.ModelChannel, _ string) bool { return IsMiniMaxChannel(channel) }},
 	{ModelChannelProtocolMiMo, func(channel model.ModelChannel, _ string) bool { return IsMiMoChannel(channel) }},
 	{ModelChannelProtocolArk, func(channel model.ModelChannel, _ string) bool { return IsArkChannel(channel) }},
-	{ModelChannelProtocolKIE, func(channel model.ModelChannel, _ string) bool { return isKIEAdminChannel(channel) }},
 }
 
 var modelConfigTestRules = []modelProtocolRule{

@@ -11,7 +11,6 @@ export const modelChannelProtocols = [
     { value: "comfyui", label: "ComfyUI", baseUrl: "" },
     { value: "autodl", label: "AutoDL", baseUrl: "https://autodl.art", directRequestPlan: true },
     { value: "ark", label: "火山方舟", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", directRequestPlan: true },
-    { value: "kie", label: "KIE", baseUrl: "https://api.kie.ai/api", directRequestPlan: true },
     { value: "mimo", label: "MiMo", baseUrl: "https://api.xiaomimimo.com", apiKeyUrl: "https://platform.xiaomimimo.com/?ref=JFZQR2" },
 ] as const;
 
@@ -78,7 +77,6 @@ export const presetChannelCards: PresetChannelCard[] = [
     { id: "autodl", name: "AutoDL", protocol: "autodl", baseUrl: "https://autodl.art", category: "recommended" },
     { id: "runninghub", name: "RunningHub", protocol: "runninghub", baseUrl: "https://www.runninghub.cn", category: "workflow" },
     { id: "comfyui", name: "ComfyUI", protocol: "comfyui", baseUrl: "", category: "workflow" },
-    { id: "kie", name: "KIE", protocol: "kie", baseUrl: "https://api.kie.ai/api", category: "recommended" },
 ];
 
 export const protocolFilterOptions: Array<{ key: ProtocolFilterKey; label: string }> = [

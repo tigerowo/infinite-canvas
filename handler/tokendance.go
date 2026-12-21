@@ -348,7 +348,7 @@ func tokenDanceKlingImageBody(payload map[string]any, modelName string, protocol
 	size := toStringSafe(payload["size"])
 	width, height, hasSize := parseAPIMartSize(size)
 	longSide := max(width, height)
-	quality := normalizeKIEQualityResolution(toStringSafe(payload["quality"]))
+	quality := normalizeQualityResolution(toStringSafe(payload["quality"]))
 	settings := map[string]any{}
 	if protocol == "kling:long-image-generation" {
 		settings["skill"] = "webpage"
@@ -367,9 +367,9 @@ func tokenDanceKlingImageBody(payload map[string]any, modelName string, protocol
 		}
 		var ratio string
 		if hasSize {
-			ratio, _ = nearestKIEAspectRatio(width, height)
+			ratio, _ = nearestAspectRatio(width, height)
 		} else {
-			ratio = normalizeKIEAspectRatio(size)
+			ratio = normalizeAspectRatio(size)
 		}
 		if ratio != "" {
 			settings["aspect_ratio"] = ratio

@@ -25,39 +25,19 @@ func TestModelProtocolRequestGoldens(t *testing.T) {
 			want: `{"model":"doubao-seedance-2.0","content":[{"type":"text","text":"scene"},{"type":"image_url","image_url":{"url":"https://media.invalid/image.png"},"role":"reference_image"},{"type":"image_url","image_url":{"url":"https://media.invalid/first.png"},"role":"first_frame"},{"type":"image_url","image_url":{"url":"https://media.invalid/last.png"},"role":"last_frame"},{"type":"video_url","video_url":{"url":"https://media.invalid/video.mp4"},"role":"reference_video"},{"type":"audio_url","audio_url":{"url":"https://media.invalid/audio.mp3"},"role":"reference_audio"}],"duration":15,"ratio":"16:9","resolution":"4k","generate_audio":true,"watermark":false}`,
 		},
 		{
-			name: "kie wrapper precedence", protocol: "kie", model: "future-model",
-			body: `{"prompt":"outer","duration":9,"seconds":"7s","input":{"prompt":"inner","custom":false,"n":2,"stream":true},"custom":true,"size":"1920x1080","resolution":"1080","quality":"high","output_format":"png","callbackUrl":"https://media.invalid/second","callBackUrl":" https://media.invalid/first "}`,
-			want: `{"model":"future-model","input":{"prompt":"outer","custom":false,"duration":"7"},"callBackUrl":"https://media.invalid/first"}`,
-		},
-		{
-			name: "kie seedance auto duration", protocol: "kie", model: "bytedance/seedance-2-5",
-			body: `{"prompt":"scene","seconds":"-1s","size":"1920x1080","resolution":"4k","video_generate_audio":false}`,
-			want: `{"model":"bytedance/seedance-2-5","input":{"prompt":"scene","duration":-1,"aspect_ratio":"16:9","resolution":"720p","generate_audio":false}}`,
-		},
-		{
-			name: "kie kling duration is not numeric", protocol: "kie", model: "kling/text-to-video",
-			body: `{"prompt":"scene","duration":10,"video_generate_audio":true,"resolution":"1080"}`,
-			want: `{"model":"kling-2.6/text-to-video","input":{"prompt":"scene","duration":"10","sound":true}}`,
-		},
-		{
-			name: "kie kling omni pure video", protocol: "kie", model: "kling-3.0-omni/transformation",
-			body: `{"prompt":"scene","duration":10,"size":"16:9","mode":"pro","video_reference":["https://media.invalid/video.mp4"],"multi_shot":true,"shot_type":"customize","multi_prompt":[{"prompt":"shot","duration":5}],"negative_prompt":"bad","video_generate_audio":true}`,
-			want: `{"model":"kling-3.0-omni/transformation","input":{"prompt":"scene","aspect_ratio":"auto","resolution":"1080p","video_urls":["https://media.invalid/video.mp4"],"audio":true}}`,
-		},
-		{
-			name: "kie seedream layer decomposition", protocol: "kie", model: "seedream/5-pro-layer-decomposition", endpoint: "/images/edits",
-			body: `{"prompt":"scene","image":"https://media.invalid/image.png","quality":"high","n":4,"output_format":"jpeg","stream":true}`,
-			want: `{"model":"seedream/5-pro-layer-decomposition","input":{"prompt":"scene","image_url":"https://media.invalid/image.png","size":"2K","output_format":"png"}}`,
-		},
-		{
-			name: "kie image alias count and size", protocol: "kie", model: "seedream/seedream-v4-text-to-image", endpoint: "/images/generations",
-			body: `{"prompt":"scene","size":"1920x1080","resolution":"4k","n":"2","num_images":3}`,
-			want: `{"model":"bytedance/seedream-v4-text-to-image","input":{"prompt":"scene","image_size":"landscape_16_9","image_resolution":"4K","max_images":3}}`,
-		},
-		{
 			name: "apimart sora caps resolution and images", protocol: "apimart", model: "sora-2",
 			body: `{"prompt":"scene","size":"1920x1080","seconds":"5s","resolution_name":"1080","image":["https://media.invalid/first.png","https://media.invalid/last.png"],"preset":"x"}`,
 			want: `{"model":"sora-2","prompt":"scene","duration":5,"resolution":"720p","image_urls":["https://media.invalid/first.png"]}`,
+		},
+		{
+			name: "apimart kling 4.5 text", protocol: "apimart", model: "kling-v4.5-preview",
+			body: `{"prompt":"scene","seconds":"45","size":"21:9","resolution_name":"1080p","preset":"normal"}`,
+			want: `{"model":"kling-v4.5-preview","prompt":"scene","duration":45,"aspect_ratio":"21:9","resolution":"1080p"}`,
+		},
+		{
+			name: "apimart kling 4.5 frames", protocol: "apimart", model: "kling-v4.5-preview",
+			body: `{"prompt":"scene","seconds":3,"size":"16:9","resolution_name":"720p","first_frame_url":"https://media.invalid/a.png","last_frame_url":"https://media.invalid/b.png"}`,
+			want: `{"model":"kling-v4.5-preview","prompt":"scene","duration":3,"resolution":"480p","image_urls":["https://media.invalid/a.png","https://media.invalid/b.png"]}`,
 		},
 		{
 			name: "apimart kling indexed shots", protocol: "apimart", model: "kling-v3",
@@ -83,13 +63,6 @@ func TestModelProtocolRequestGoldens(t *testing.T) {
 			name: "apimart seedream image caps resolution drops count", protocol: "apimart", model: "seedream-5-0-pro", endpoint: "/images/generations",
 			body: `{"prompt":"scene","resolution":"4K","quality":"high","n":4,"output_format":"jpg"}`,
 			want: `{"model":"seedream-5-0-pro","prompt":"scene","resolution":"2K"}`,
-		},
-		{
-			name: "kie upload metadata", protocol: "kie", model: "bytedance/seedance-2", endpoint: "/videos",
-			url:     "https://upstream.invalid/v1/jobs/createTask",
-			body:    `{"prompt":"scene","input_reference[]":["https://direct-reference.invalid/run/image/0","https://direct-reference.invalid/run/image/1"],"video_reference[]":["https://direct-reference.invalid/run/video/0"],"audio_reference[]":["https://direct-reference.invalid/run/audio/0"]}`,
-			want:    `{"model":"bytedance/seedance-2","input":{"prompt":"scene","reference_image_urls":["https://direct-reference.invalid/run/image/0","https://direct-reference.invalid/run/image/1"],"reference_video_urls":["https://direct-reference.invalid/run/video/0"],"reference_audio_urls":["https://direct-reference.invalid/run/audio/0"],"return_last_frame":false}}`,
-			uploads: `{"image":{"url":"https://kieai.redpandaai.co/api/file-stream-upload","fileField":"file","fileNameField":"fileName","extraFields":{"uploadPath":"images/user-uploads"},"responsePaths":["data.downloadUrl","data.fileUrl","data.url"]},"video":{"url":"https://kieai.redpandaai.co/api/file-stream-upload","fileField":"file","fileNameField":"fileName","extraFields":{"uploadPath":"videos/user-uploads"},"responsePaths":["data.downloadUrl","data.fileUrl","data.url"]},"audio":{"url":"https://kieai.redpandaai.co/api/file-stream-upload","fileField":"file","fileNameField":"fileName","extraFields":{"uploadPath":"audios/user-uploads"},"responsePaths":["data.downloadUrl","data.fileUrl","data.url"]}}`,
 		},
 		{
 			name: "apimart upload metadata", protocol: "apimart", model: "gpt-image-2-apimart", endpoint: "/images/edits",
@@ -146,14 +119,13 @@ func TestModelProtocolDirectSecurityContract(t *testing.T) {
 		body                                     any
 		want                                     string
 	}{
-		{"missing model first", "kie", "bad", "", "/bad", nil, "缺少模型名称"},
-		{"unsupported endpoint", "kie", "bad", "model", "/audio/speech", nil, "当前接口不支持本地参数转译"},
-		{"invalid base", "kie", "ftp://api.example", "model", "/videos", nil, "渠道地址格式错误"},
-		{"nested key", "kie", "", "model", "", map[string]any{"input": []any{map[string]any{" API_KEY ": "secret"}}}, "参数转译请求不能包含 API Key"},
-		{"nested data URL", "kie", "", "model", "", map[string]any{"input": []any{" DATA:image/png;base64,AAAA "}}, "参考文件不能传给参数转译接口"},
-		{"nested blob URL", "kie", "", "model", "", map[string]any{"input": []any{"blob:https://local.invalid/id"}}, "参考文件不能传给参数转译接口"},
+		{"missing model first", "apimart", "bad", "", "/bad", nil, "缺少模型名称"},
+		{"unsupported endpoint", "apimart", "bad", "model", "/audio/speech", nil, "当前接口不支持本地参数转译"},
+		{"invalid base", "apimart", "ftp://api.example", "model", "/videos", nil, "渠道地址格式错误"},
+		{"nested key", "apimart", "", "model", "", map[string]any{"input": []any{map[string]any{" API_KEY ": "secret"}}}, "参数转译请求不能包含 API Key"},
+		{"nested data URL", "apimart", "", "model", "", map[string]any{"input": []any{" DATA:image/png;base64,AAAA "}}, "参考文件不能传给参数转译接口"},
+		{"nested blob URL", "apimart", "", "model", "", map[string]any{"input": []any{"blob:https://local.invalid/id"}}, "参考文件不能传给参数转译接口"},
 		{"unsupported protocol", "openai", "", "model", "", map[string]any{"prompt": "scene"}, "当前渠道不支持本地复用后端转译"},
-		{"kie required input", "kie", "", "kling-3.0-omni/image-to-video", "", map[string]any{"prompt": "scene"}, "KIE required input missing: image_urls"},
 		{"apimart required input", "apimart", "", "kling-v2-6-motion-control", "", map[string]any{"prompt": "scene"}, "motion-control 模型缺少参考图和参考视频"},
 	}
 	for _, test := range tests {
@@ -181,7 +153,7 @@ func TestModelProtocolDirectHTTPEnvelope(t *testing.T) {
 	tests := []struct {
 		name, body, want string
 	}{
-		{"anonymous success", `{"channel":{"protocol":"kie","baseUrl":"https://upstream.invalid"},"model":"future-model","endpoint":"/videos","body":{"prompt":"scene"}}`, `{"code":0,"data":{"provider":"kie","url":"https://upstream.invalid/v1/jobs/createTask","contentType":"application/json","body":{"model":"future-model","input":{"prompt":"scene"}}},"msg":"ok"}`},
+		{"anonymous success", `{"channel":{"protocol":"apimart","baseUrl":"https://upstream.invalid"},"model":"future-model","endpoint":"/videos","body":{"prompt":"scene","seconds":"7s"}}`, `{"code":0,"data":{"provider":"apimart","url":"https://upstream.invalid/v1/videos/generations","contentType":"application/json","body":{"model":"future-model","prompt":"scene","duration":7}},"msg":"ok"}`},
 		{"empty", "", `{"code":1,"data":null,"msg":"请求参数不能为空"}`},
 		{"invalid JSON", "{", `{"code":1,"data":null,"msg":"请求参数格式错误"}`},
 		{"missing model", "{}", `{"code":1,"data":null,"msg":"缺少模型名称"}`},

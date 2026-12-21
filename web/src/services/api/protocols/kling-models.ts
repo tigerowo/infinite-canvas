@@ -1,6 +1,6 @@
 import { seedanceRatioOptions } from "@/lib/seedance-video";
 import { modelKey } from "@/lib/video-model-capabilities";
-import { channelIdForActiveModel, channelProtocolForConfig, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
+import { channelIdForActiveModel, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 
 export const klingV26ModeOptions = [
     { value: "std", title: "标准模式", desc: "(720P 无声)" },
@@ -19,12 +19,6 @@ export const klingV26RatioLabels: Record<string, string> = {
     "9:16": "720x1280",
     "1:1": "960x960",
 };
-export const grokVideoModeOptions = [
-    { value: "fun", title: "Fun" },
-    { value: "normal", title: "Normal" },
-    { value: "spicy", title: "Spicy" },
-] as const;
-
 export function isAPIMartKlingV26Config(config: AiConfig, modelName: string) {
     return isAPIMartKlingConfig(config, modelName, "kling-v2-6");
 }
@@ -35,21 +29,6 @@ export function isAPIMartKlingV3Config(config: AiConfig, modelName: string) {
 
 export function isAPIMartKlingMotionControlConfig(config: AiConfig, modelName: string) {
     return isProviderKlingConfig(config, modelName, "kling-v2-6-motion-control", "apimart");
-}
-
-export function isKIEKlingV3Config(config: AiConfig, modelName: string) {
-    return isProviderKlingConfig(config, modelName, "kling-3-0-video", "kie") || Boolean(kieKlingOmniVariant(config, modelName));
-}
-
-export function kieKlingOmniVariant(config: AiConfig, modelName: string) {
-    const key = modelKey(modelName || config.model || config.videoModel);
-    const variant = key.startsWith("kling-3-0-omni-") ? key.slice("kling-3-0-omni-".length) : "";
-    if (!["text-to-video", "image-to-video", "reference-to-video", "transformation"].includes(variant)) return "";
-    return isProviderKlingConfig(config, modelName, key, "kie") ? variant : "";
-}
-
-export function isKIEKlingMotionControlConfig(config: AiConfig, modelName: string) {
-    return isProviderKlingConfig(config, modelName, "kling-2-6-motion-control", "kie") || isProviderKlingConfig(config, modelName, "kling-3-0-motion-control", "kie");
 }
 
 function isAPIMartKlingConfig(config: AiConfig, modelName: string, key: string) {
@@ -82,10 +61,4 @@ export function normalizeKlingV26Duration(value: string) {
 export function normalizeKlingV3Duration(value: string) {
     const seconds = Math.floor(Number(value) || 3);
     return Math.max(3, Math.min(15, seconds));
-}
-
-export function isKIEGrokVideoModel(config: AiConfig, modelName: string) {
-    const model = (modelName || "").toLowerCase().trim();
-    if (model !== "grok-imagine/text-to-video" && model !== "grok-imagine/image-to-video") return false;
-    return channelProtocolForConfig({ ...config, model, videoModel: model }) === "kie";
 }

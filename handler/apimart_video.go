@@ -418,6 +418,10 @@ func apimartVideoConfig(modelName string) apimartInputConfig {
 		config.imageRefKind = "single"
 		config.videoRefField = "video_url"
 		config.videoRefKind = "single"
+	case isAPIMartKlingV45(model):
+		config.imageRefKind = "array_frames"
+		config.maxImageRefs = 2
+		config.dropAspectWithImage = true
 	case strings.Contains(model, "kling-v2-6"), strings.Contains(model, "kling-2-6"):
 		config.aspectField = "aspect_ratio"
 		config.hasResolution = false
@@ -679,6 +683,9 @@ func normalizeAPIMartImageCount(payload map[string]any, config apimartInputConfi
 
 func applyAPIMartVideoDefaults(payload map[string]any, modelName string) {
 	model := normalizeAPIMartModelName(modelName)
+	if isAPIMartKlingV45(model) && payload["resolution"] == "720p" {
+		payload["resolution"] = "480p"
+	}
 	if model == "happyhorse-1-0" || model == "happyhorse-1-1" {
 		if _, exists := payload["watermark"]; !exists {
 			payload["watermark"] = false
@@ -823,7 +830,7 @@ func applyAPIMartVideoDefaults(payload map[string]any, modelName string) {
 			payload["omni_reference_task_type"] = "reference"
 		}
 		switch strings.ToLower(strings.TrimSpace(toStringSafe(payload["resolution"]))) {
-		case "2k", "4k":
+		case "2k":
 			payload["resolution"] = "1080P"
 		}
 		if strings.EqualFold(strings.TrimSpace(toStringSafe(payload["aspect_ratio"])), "auto") {
@@ -1812,7 +1819,7 @@ func uploadAPIMartReferenceBytes(channel model.ModelChannel, kind string, data [
 	writer := multipart.NewWriter(&requestBody)
 	filename = normalizeAPIMartReferenceFilename(filename, contentType)
 	partHeader := textproto.MIMEHeader{}
-	partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, escapeKIEFormFilename(filename)))
+	partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, escapeFormFilename(filename)))
 	partHeader.Set("Content-Type", contentType)
 	part, err := writer.CreatePart(partHeader)
 	if err != nil {
@@ -1926,6 +1933,11 @@ func detectAPIMartReferenceContentType(filename string) string {
 func isAPIMartKlingV26MotionControlModel(modelName string) bool {
 	model := normalizeAPIMartModelName(modelName)
 	return model == "kling-v2-6-motion-control" || model == "kling-v3-motion-control"
+}
+
+func isAPIMartKlingV45(model string) bool {
+	_, v, ok := strings.Cut("-"+strings.ReplaceAll(model, " ", "-")+"-", "-kling")
+	return ok && strings.HasPrefix(strings.TrimPrefix(strings.TrimPrefix(v, "-"), "v"), "4-5-")
 }
 
 func normalizeAPIMartModelName(modelName string) string {

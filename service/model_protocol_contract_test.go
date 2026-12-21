@@ -14,11 +14,11 @@ import (
 )
 
 func TestModelProtocolAuthContract(t *testing.T) {
-	for _, protocol := range []string{"", "openai", " GEMINI ", "grok2api", "minimax", "apimart", "kie", "mimo", " AUTODL ", "ark", "unknown"} {
+	for _, protocol := range []string{"", "openai", " GEMINI ", "grok2api", "minimax", "apimart", "mimo", " AUTODL ", "ark", "unknown"} {
 		request := httptest.NewRequest(http.MethodPost, "https://upstream.invalid", nil)
 		request.Header.Set("Authorization", "existing authorization")
 		request.Header.Set("x-goog-api-key", "existing google key")
-		channel := model.ModelChannel{Protocol: protocol, APIKey: "test-key", BaseURL: "https://api.kie.ai"}
+		channel := model.ModelChannel{Protocol: protocol, APIKey: "test-key", BaseURL: "https://upstream.invalid"}
 		SetModelChannelAuthHeader(request, channel)
 		wantAuthorization, wantGoogle := "Bearer test-key", "existing google key"
 		if protocol == " GEMINI " {
@@ -39,17 +39,14 @@ func TestModelProtocolStaticDiscoveryPrecedence(t *testing.T) {
 		return nil, errors.New("network forbidden")
 	})
 	mimo := MiMoModels()
-	kie := kieMarketModels()
 	sort.Strings(mimo)
-	sort.Strings(kie)
 	tests := []struct {
 		name, protocol, baseURL string
 		want                    []string
 	}{
-		{"minimax before URL inference", "minimax", "https://xiaomimimo.com/kie.ai", []string{"MiniMax-H3", "speech-2.8-hd", "speech-2.8-turbo", "speech-2.6-hd", "speech-2.6-turbo", "speech-02-hd", "speech-02-turbo", "speech-01-hd", "speech-01-turbo"}},
-		{"mimo URL before explicit kie", "kie", "https://xiaomimimo.com", mimo},
-		{"mimo before kie URL", "mimo", "https://api.kie.ai", mimo},
-		{"kie URL inference", "openai", "https://api.kie.ai", kie},
+		{"minimax before URL inference", "minimax", "https://xiaomimimo.com", []string{"MiniMax-H3", "speech-2.8-hd", "speech-2.8-turbo", "speech-2.6-hd", "speech-2.6-turbo", "speech-02-hd", "speech-02-turbo", "speech-01-hd", "speech-01-turbo"}},
+		{"mimo URL with openai protocol", "openai", "https://xiaomimimo.com", mimo},
+		{"explicit mimo protocol", "mimo", "https://upstream.invalid", mimo},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -79,8 +76,8 @@ func TestModelProtocolGeminiDiscoveryContract(t *testing.T) {
 		}
 		return protocolAdminResponse(`{"models":[{"name":"models/a","supportedGenerationMethods":["predictLongRunning"]},{"name":"models/z","supportedGenerationMethods":["generateContent"]},{"name":"models/imagen-b"}]}`), nil
 	})
-	// Gemini must win even when the URL also looks like a KIE channel.
-	got, err := AdminChannelModels(nil, model.ModelChannel{Protocol: "gemini", BaseURL: "https://api.kie.ai/v1beta", APIKey: "test-key"})
+	// Gemini must win even when the URL also looks like a MiMo channel.
+	got, err := AdminChannelModels(nil, model.ModelChannel{Protocol: "gemini", BaseURL: "https://api.xiaomimimo.com/v1beta", APIKey: "test-key"})
 	want := []string{"a", "imagen-b", "veo-a", "z"}
 	if err != nil || !reflect.DeepEqual(got, want) || calls != 2 {
 		t.Fatalf("Gemini discovery got %v, %v, %d calls; want %v, 2 calls", got, err, calls, want)

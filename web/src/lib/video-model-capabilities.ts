@@ -4,6 +4,10 @@ export function modelKey(modelName: string) {
 
 export const SEEDANCE_25_FLASH = /^(?:doubao-)?seedance-2-5-flash$/;
 
+export function isKlingV45Model(modelName: string) {
+    return /\bkling[- ]?v?4-5\b/.test(modelKey(modelName));
+}
+
 export function isCogVideoX3Model(modelName: string) {
     return modelKey(modelName) === "cogvideox-3";
 }
@@ -26,6 +30,7 @@ export function normalizeCogVideoX3Duration(value: string) {
 
 export function videoDurationOptionsForModel(modelName: string) {
     const model = modelKey(modelName);
+    if (isKlingV45Model(model)) return Array.from({ length: 43 }, (_, i) => i + 3);
     if (model === "apimart-zoe") return [-1, ...Array.from({ length: 27 }, (_, index) => index + 4)];
     if (model === "magi-2") return Array.from({ length: 27 }, (_, index) => index + 4);
     if (model === "happywan" || model === "happywan-prime") return [-1, ...Array.from({ length: 44 }, (_, index) => index + 2)];
@@ -44,6 +49,7 @@ export function supportsVideoFrameReferences(modelName: string, protocol = "") {
     if (protocol === "autodl") return modelName === "minimax_h3_b99_002" || modelName === "minimax_h3_lightx2v";
     const model = modelKey(modelName);
     return (
+        isKlingV45Model(model) ||
         isAgnesVideoV25Model(model) ||
         isCogVideoX3Model(model) ||
         model === "bytedance-seedance-2" ||

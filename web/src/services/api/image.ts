@@ -3,7 +3,6 @@ import { executeParameterTranslation, findParameterTranslation, normalizeTransla
 
 import { isMiniMaxChannel, miniMaxModels } from "@/lib/minimax-video";
 import { dataUrlToFile, detectedImageMime, imageMime } from "@/lib/image-utils";
-import { isKIESeedreamLayerDecompositionModel } from "@/lib/kie-models";
 import { aspectOptions } from "@/components/image-settings-panel";
 import { isMimoChannel, mimoModels } from "@/lib/mimo-tts";
 import { isMiniMaxOfficialBaseUrl, miniMaxImageModels, modelChannelAttributionHeaders, modelChannelDefaultBaseUrls } from "@/lib/model-channel";
@@ -1148,7 +1147,7 @@ export async function createCanvasImageTask(config: AiConfig & { seedIndex?: num
             progress: 100,
             image_url: image.dataUrl,
             mimeType: image.mimeType || imageMime(image.dataUrl),
-            ...(translation || isKIESeedreamLayerDecompositionModel(config.model) ? { image_urls: images.map((item) => item.dataUrl) } : {}),
+            ...(translation ? { image_urls: images.map((item) => item.dataUrl) } : {}),
         }, image.id);
     }
     if (!translation && (config.imageOutputFormat === "gif" || config.imageOutputFormat === "svg")) config = { ...config, streamImages: "" };

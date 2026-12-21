@@ -4,7 +4,6 @@ import type { ModelChannelProtocol } from "@/lib/model-channel";
 import { defaultConfig, type AiConfig } from "@/stores/use-config-store";
 import {
     isAPIMartKlingMotionControlConfig, isAPIMartKlingV26Config, isAPIMartKlingV3Config,
-    isKIEGrokVideoModel, isKIEKlingMotionControlConfig, isKIEKlingV3Config, kieKlingOmniVariant,
     klingV26DurationOptions, klingV26ModeOptions, klingV3DurationOptions, klingV3ModeOptions,
     normalizeKlingV26Duration, normalizeKlingV26Ratio, normalizeKlingV3Duration,
 } from "./kling-models";
@@ -39,6 +38,8 @@ test("same model on different channels retains the selected channel identity", (
     config.localChannels.unshift({ ...config.localChannels[0], id: "other", name: "APIMart" });
     assert.equal(isAPIMartKlingV3Config(config, model), false);
     config.videoChannelId = "other";
+    assert.equal(isAPIMartKlingV3Config(config, model), false);
+    config.activeChannelId = "other";
     assert.equal(isAPIMartKlingV3Config(config, model), true);
 });
 
@@ -46,23 +47,6 @@ test("Kling model variants keep existing exact normalized matches", () => {
     const apimart = configFor("kling-v2.6", "openai", "APIMart");
     assert.equal(isAPIMartKlingV26Config(apimart, "kling-v2.6"), true);
     assert.equal(isAPIMartKlingMotionControlConfig(apimart, "kling-v2.6-motion-control"), true);
-    const kie = configFor("kling-3.0/video", "openai", "KIE");
-    assert.equal(isKIEKlingV3Config(kie, "kling-3.0/video"), true);
-    assert.equal(isKIEKlingMotionControlConfig(kie, "kling-2.6/motion-control"), true);
-    assert.equal(isKIEKlingMotionControlConfig(kie, "kling-3.0/motion-control"), true);
-    for (const variant of ["text-to-video", "image-to-video", "reference-to-video", "transformation"]) {
-        const model = `kling-3.0-omni/${variant}`;
-        assert.equal(kieKlingOmniVariant(kie, model), variant);
-        assert.equal(isKIEKlingV3Config(kie, model), true);
-    }
-    assert.equal(kieKlingOmniVariant(kie, "kling-3.0-omni/unknown"), "");
-});
-
-test("KIE Grok detection remains protocol-based, unlike Kling panel detection", () => {
-    const model = "grok-imagine/text-to-video";
-    assert.equal(isKIEGrokVideoModel(configFor(model, "openai", "KIE"), model), false);
-    assert.equal(isKIEGrokVideoModel(configFor(model, "kie"), model), true);
-    assert.equal(isKIEGrokVideoModel(configFor(model, "kie"), "grok-imagine-video"), false);
 });
 
 test("panel duration and ratio normalization preserve all existing boundaries", () => {

@@ -14,23 +14,17 @@ func TestModelProtocolProxyPathContract(t *testing.T) {
 	tests := []struct {
 		name, protocol, baseURL, model, path, want string
 	}{
-		{"autodl create before URL inference", "autodl", "https://api.kie.ai", "minimax_h3_b99_002", "/videos", "/api/v1/comfyui/comfyui_workflow/minimax_h3_b99_002"},
+		{"autodl create", "autodl", "https://upstream.invalid", "minimax_h3_b99_002", "/videos", "/api/v1/comfyui/comfyui_workflow/minimax_h3_b99_002"},
 		{"autodl audio", "autodl", "", "indextts2-v1", "/audio/speech", "/api/v1/comfyui/comfyui_workflow/indextts2-v1"},
 		{"autodl poll escaped", "autodl", "", "minimax_h3_b99_002", "/videos/task a?b", "/api/v1/comfyui/comfyui_workflow/result/task%20a%3Fb"},
 		{"gemini chat", "gemini", "", "models/gemini-test", "/chat/completions", "/v1beta/models/gemini-test:streamGenerateContent?alt=sse"},
 		{"gemini speech before mimo", "gemini", "", "mimo-v2.5-tts", "/audio/speech", "/v1beta/models/mimo-v2.5-tts:generateContent"},
-		{"gemini video before cog", " GEMINI ", "https://api.kie.ai", "cogvideox-3", "/videos", "/v1beta/models/cogvideox-3:predictLongRunning"},
+		{"gemini video before cog", " GEMINI ", "https://upstream.invalid", "cogvideox-3", "/videos", "/v1beta/models/cogvideox-3:predictLongRunning"},
 		{"gemini operation", "gemini", "", "veo", "/videos/operations/task", "/v1beta/operations/task"},
-		{"minimax create before kie URL", "minimax", "https://api.kie.ai", "MiniMax-H3", "/videos", "/v2/video_generation"},
+		{"minimax create", "minimax", "https://upstream.invalid", "MiniMax-H3", "/videos", "/v2/video_generation"},
 		{"minimax tts", "minimax", "", "speech-2.8-hd", "/audio/speech", "/v1/t2a_v2"},
-		{"minimax other endpoint stops kie", "minimax", "https://api.kie.ai", "MiniMax-H3", "/images/generations", "/images/generations"},
-		{"cog before kie", "kie", "", " COGVIDEOX-3 ", "/videos", "/videos/generations"},
-		{"kie grok image special", "kie", "", " GROK-IMAGINE-IMAGE-2-0/TEXT-TO-IMAGE ", "/images/generations", "/client/tasks"},
-		{"kie URL beats apimart", "apimart", "https://api.kie.ai", "sora-2", "/videos", "/jobs/createTask"},
-		{"kie model marker beats apimart", "apimart", "", "vendor/kie/model", "/videos", "/jobs/createTask"},
-		{"kie beats seedance", "kie", "", "bytedance/seedance-2", "/videos", "/jobs/createTask"},
-		{"kie query escaped", "kie", "", "video-model", "/videos/task a+b?c", "/jobs/recordInfo?taskId=task+a%2Bb%3Fc"},
-		{"kie content unchanged", "kie", "", "video-model", "/videos/task/content", "/videos/task/content"},
+		{"minimax other endpoint passthrough", "minimax", "https://upstream.invalid", "MiniMax-H3", "/images/generations", "/images/generations"},
+		{"cog with openai protocol", "openai", "", " COGVIDEOX-3 ", "/videos", "/videos/generations"},
 		{"apimart video before seedance", " APIMART ", "", "doubao-seedance-2", "/videos", "/videos/generations"},
 		{"apimart image edit", "apimart", "", "gpt-image-2", "/images/edits", "/images/generations"},
 		{"apimart grok edit kept", "apimart", "", "GROK_IMAGINE/edit", "/images/edits", "/images/edits"},
@@ -88,7 +82,7 @@ func TestModelProtocolProxyPreparationOrder(t *testing.T) {
 		mode                                                 aiProtocolRequestMode
 	}{
 		{
-			name: "Gemini continues MiMo and retains Gemini path", protocol: "gemini", baseURL: "https://api.kie.ai", model: "mimo-v2.5-tts", endpoint: "/audio/speech",
+			name: "Gemini continues MiMo and retains Gemini path", protocol: "gemini", baseURL: "https://upstream.invalid", model: "mimo-v2.5-tts", endpoint: "/audio/speech",
 			body:     `{"model":"discarded-by-Gemini","stream":true,"input":" hello ","instructions":" calm ","response_format":"MP3"}`,
 			wantPath: "/v1beta/models/mimo-v2.5-tts:generateContent", wantLabel: "MiMo TTS",
 			wantBody: `{"model":"mimo-v2.5-tts","messages":[{"role":"user","content":"calm"},{"role":"assistant","content":"hello"}],"audio":{"format":"mp3","voice":"冰糖"}}`,
@@ -98,12 +92,12 @@ func TestModelProtocolProxyPreparationOrder(t *testing.T) {
 			wantPath: "/v1beta/models/mimo-v2.5-tts:generateContent", wantLabel: "Gemini", wantError: "unexpected end of JSON input",
 		},
 		{
-			name: "Gemini video stops before KIE", protocol: "gemini", baseURL: "https://api.kie.ai", model: "future-model", path: "/jobs/createTask", mode: aiProtocolVideoRequest,
+			name: "Gemini video keeps upstream path", protocol: "gemini", baseURL: "https://upstream.invalid", model: "future-model", path: "/videos/generations", mode: aiProtocolVideoRequest,
 			body:     `{"model":"inner","stream":true,"prompt":"scene","seconds":7}`,
-			wantPath: "/jobs/createTask", wantLabel: "Gemini", wantBody: `{"prompt":"scene","seconds":7}`,
+			wantPath: "/videos/generations", wantLabel: "Gemini", wantBody: `{"prompt":"scene","seconds":7}`,
 		},
 		{
-			name: "video KIE mismatch continues APIMart", protocol: "apimart", baseURL: "https://api.kie.ai", model: "future-model", path: "/videos/generations", mode: aiProtocolVideoRequest,
+			name: "APIMart video preparation", protocol: "apimart", baseURL: "https://upstream.invalid", model: "future-model", path: "/videos/generations", mode: aiProtocolVideoRequest,
 			body:     `{"prompt":"scene","seconds":"7s"}`,
 			wantPath: "/videos/generations", wantLabel: "APIMart video", wantBody: `{"model":"future-model","prompt":"scene","duration":7}`,
 		},
@@ -165,7 +159,7 @@ func TestTokenDanceMiniMaxTTSRequest(t *testing.T) {
 
 // Ordinary conversion fixtures live in RequestGoldens; these lock down overlapping routes.
 func TestModelProtocolVideoResponsePrecedence(t *testing.T) {
-	const kie = `{"code":200,"data":{"taskId":"task"}}`
+	const generic = `{"code":200,"data":{"taskId":"task"}}`
 	const apimart = `{"code":200,"data":[{"task_id":"task","status":"submitted"}]}`
 	const video = `{"id":"task","object":"video","status":"processing","model":"future-model"}`
 	const gemini = `{"name":"operations/task","code":200,"data":{"taskId":"task"}}`
@@ -174,17 +168,16 @@ func TestModelProtocolVideoResponsePrecedence(t *testing.T) {
 	tests := []struct {
 		name, protocol, path, body, create, status string
 	}{
-		{"Gemini before KIE create", "gemini", "/jobs/createTask", gemini, geminiVideo, geminiVideo},
-		{"Gemini before KIE status", "gemini", "/jobs/recordInfo", gemini, geminiVideo, geminiVideo},
-		{"KIE URL before APIMart", "apimart", "/jobs/createTask", kie, video, kie},
-		{"KIE path mismatch continues APIMart", "apimart", "/videos/generations", apimart, video, apimart},
-		{"KIE status path mismatch continues APIMart", "apimart", "/tasks/task", failed, failed, `{"id":"task","object":"video","status":"failed","progress":0,"model":"future-model","error":"failed"}`},
-		{"unmatched path passes through", "apimart", "/videos", kie, kie, kie},
+		{"Gemini create", "gemini", "/videos/generations", gemini, geminiVideo, geminiVideo},
+		{"Gemini status", "gemini", "/tasks/task", gemini, geminiVideo, geminiVideo},
+		{"APIMart create", "apimart", "/videos/generations", apimart, video, apimart},
+		{"APIMart status", "apimart", "/tasks/task", failed, failed, `{"id":"task","object":"video","status":"failed","progress":0,"model":"future-model","error":"failed"}`},
+		{"unmatched path passes through", "apimart", "/videos", generic, generic, generic},
 		{"malformed body passes through", "apimart", "/videos/generations", "{", "{", "{"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			channel := model.ModelChannel{Protocol: test.protocol, BaseURL: "https://api.kie.ai"}
+			channel := model.ModelChannel{Protocol: test.protocol, BaseURL: "https://upstream.invalid"}
 			request := httptest.NewRequest(http.MethodPost, "https://upstream.invalid"+test.path, nil)
 			assertProtocolBytes(t, transformVideoCreatePayload([]byte(test.body), request, channel, "future-model"), []byte(test.create))
 			assertProtocolBytes(t, transformVideoStatusPayload([]byte(test.body), request, channel, "future-model"), []byte(test.status))
