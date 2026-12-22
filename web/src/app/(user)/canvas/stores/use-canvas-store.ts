@@ -173,7 +173,7 @@ async function flushProjectSave(id: string) {
             if (pendingProjectSaves.get(id)?.token === token) cancelProjectSaves([id]);
             editor?.watch?.abort();
             if (editor) editor.closed = true;
-        } else if (pendingProjectSaves.get(id) === pending && message !== "引用的云端文件已删除或正在删除") {
+        } else if (pendingProjectSaves.get(id) === pending && message !== "引用的云端文件已删除或正在删除" && message !== "云端文件删除处理中") {
             scheduleSave(pending, 5000);
         }
     } finally {

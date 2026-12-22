@@ -470,7 +470,7 @@ func RunStorageDeletes() {
 
 func finishDelete(db *gorm.DB, o model.StorageObject, err error) error {
 	var retry int64
-	if err != nil {
+	if err != nil && o.Attempts < 4 {
 		delay := [...]time.Duration{5*time.Second, time.Minute, 5*time.Minute}[min(o.Attempts, 2)]
 		retry = time.Now().Add(delay).UnixMilli()
 		log.Printf("storage delete %s retry in %s: %v", o.ID, delay, err)

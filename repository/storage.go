@@ -223,7 +223,7 @@ func UpdateStorageHistory(source string, media ...*model.CanvasMedia) error {
 func ClaimStorageDeletes(db *gorm.DB, now time.Time, id string, limit int, done []model.StorageObject) (batch []model.StorageObject, wait time.Duration, err error) {
 	err = db.Transaction(func(tx *gorm.DB) error {
 		if e := FinishStorageDelete(tx, 0, done...); e != nil { return e }
-		q := tx.Clauses(storageLock).Where("gc_at >= 0 AND NOT EXISTS (SELECT 1 FROM storage_object_refs r WHERE r.object_id = storage_objects.id)")
+		q := tx.Clauses(storageLock).Where("gc_at >= 0 AND attempts < 5 AND NOT EXISTS (SELECT 1 FROM storage_object_refs r WHERE r.object_id = storage_objects.id)")
 		if id != "" { q = q.Where("id = ? AND (gc_at <= ? OR deleted_at <> '')", id, now.UnixMilli()) }
 		if e := q.Order("gc_at, id").Limit(limit).Find(&batch).Error; e != nil { return e }
 		if len(batch) == 0 { wait = -1; return nil }
@@ -252,21 +252,15 @@ func ClaimStorageDeletes(db *gorm.DB, now time.Time, id string, limit int, done 
 }
 
 func FinishStorageDelete(db *gorm.DB, retry int64, done ...model.StorageObject) error {
-	var private, public [][]any
-	for _, o := range done {
-		key := []any{o.ID, o.DeletedAt}
-		if o.PublicURL == "" { private = append(private, key) } else { public = append(public, key) }
+	if len(done) == 0 { return nil }
+	keys := make([][]any, len(done))
+	for i, o := range done {
+		keys[i] = []any{o.ID, o.DeletedAt}
 	}
 	const match = "gc_at = -2 AND (id, deleted_at) IN ?"
 	if retry != 0 {
 		o := done[0]
-		return db.Model(&model.StorageObject{}).Where(match, append(private,public...)).Updates(map[string]any{"gc_at":retry,"attempts":o.Attempts+1}).Error
+		return db.Model(&model.StorageObject{}).Where(match, keys).Updates(map[string]any{"gc_at":retry,"attempts":o.Attempts+1}).Error
 	}
-	if len(public)>0 {
-		if err := db.Model(&model.StorageObject{}).Where(match, public).Updates(map[string]any{
-			"gc_at":-3,"object_key":"","provider_id":"","bucket":"","storage_target":"","created_by":"","sha256":"",
-		}).Error; err != nil { return err }
-	}
-	if len(private)==0 { return nil }
-	return db.Where(match, private).Delete(&model.StorageObject{}).Error
+	return db.Where(match, keys).Delete(&model.StorageObject{}).Error
 }
