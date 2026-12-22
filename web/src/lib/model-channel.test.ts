@@ -10,7 +10,6 @@ test("built-in protocol options retain both settings panels' labels and order", 
         { label: "MiniMax & METASO", value: "minimax" },
         { label: "UCloud", value: "ucloud" },
         { label: "APIMart", value: "apimart" },
-        { label: "88API", value: "88api" },
         { label: "TokenDance", value: "tokendance" },
         { label: "RunningHub", value: "runninghub" },
         { label: "ComfyUI", value: "comfyui" },
@@ -28,7 +27,6 @@ test("built-in protocols retain all existing default URLs and API Key links", ()
         minimax: "https://metaso.cn/api/minimax",
         ucloud: "https://cp.compshare.cn",
         apimart: "https://api.apimart.ai",
-        "88api": "https://88api.net",
         runninghub: "https://www.runninghub.cn",
         comfyui: "",
         autodl: "https://autodl.art",
@@ -40,8 +38,7 @@ test("built-in protocols retain all existing default URLs and API Key links", ()
         minimax: "https://metaso.cn/minimax-h3/?s=tt",
         ucloud: "https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas",
         apimart: "https://apimart.ai/register?aff=fWMrEv",
-        "88api": "https://88api.net/sign-up?aff=25ty",
-        mimo: "https://platform.xiaomimimo.com/?ref=JFZQR2",
+        mimo: "https://mimo.mi.com/?ref=JFZQR2",
     });
 });
 

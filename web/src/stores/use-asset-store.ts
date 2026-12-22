@@ -247,7 +247,7 @@ export const useAssetStore = create<AssetStore>()(
                     } catch (error) {
                         console.error("媒体引用检查或清理失败", error);
                     }
-                    if (storageKeys?.size) window.setTimeout(run, [5000, 60000, 300000][Math.min(attempt++, 2)]);
+                    if (storageKeys?.size && attempt < 4) window.setTimeout(run, [5000, 60000, 300000][Math.min(attempt++, 2)]);
                 };
                 window.setTimeout(run, 0);
             },
