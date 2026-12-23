@@ -41,7 +41,9 @@ export const useUserStore = create<UserStore>()(
                     }
                     set({ user, isReady: true, isLoading: false });
                 } catch {
-                    set({ token: "", user: null, isReady: true, isLoading: false });
+                    // 令牌失效时接口会返回 guest，走到这里只是暂时连不上，保留登录稍后再查
+                    set({ isReady: true, isLoading: false });
+                    if (!get().user) window.setTimeout(() => void get().hydrateUser(), 5000);
                 }
             },
             login: async (payload) => {
