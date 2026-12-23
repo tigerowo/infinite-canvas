@@ -146,7 +146,7 @@ export const useAssetStore = create<AssetStore>()(
                     const remote = await fetchUserAssetData<AssetSnapshot>(token);
                     const remoteAssets = await Promise.all(
                         (Array.isArray(remote?.assets) ? remote.assets : []).map((asset) =>
-                            asset.kind === "image" && asset.data.storageKey?.startsWith("image:") ? resolveStoredAsset(asset) : asset,
+                            (asset.kind === "image" && asset.data.storageKey?.startsWith("image:")) || ((asset.kind === "video" || asset.kind === "audio") && asset.data.url.startsWith("blob:")) ? resolveStoredAsset(asset).catch(() => asset) : asset,
                         ),
                     );
                     if (token !== useUserStore.getState().token || token !== activeAssetSyncToken) return;
