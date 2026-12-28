@@ -15,7 +15,7 @@ import { isUCloudAudioConfig } from "@/services/api/ucloud";
 import { comfyOutputStorageKey, getWorkflowTask, submitWorkflowTask, workflowMediaSource, type WorkflowGenerationTask } from "@/services/api/workflow-generation";
 import type { WorkflowRef } from "@/lib/workflow-channel";
 import { channelProtocolForConfig, defaultConfig, resolveModelForCapability, type AiConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
-import { collectImageStorageKeys, deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, downloadGeneratedImage, resolveImageUrl, uploadImage, uploadRemoteImageToServer, type UploadedImage } from "@/services/image-storage";
+import { autoSyncImage, collectImageStorageKeys, deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, downloadGeneratedImage, resolveImageUrl, uploadImage, uploadRemoteImageToServer, type UploadedImage } from "@/services/image-storage";
 import { uploadAnonymousTemporaryFile } from "@/services/anonymous-storage";
 import { downloadRemoteMedia, readVideoMeta, resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer, type UploadedFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
@@ -2495,13 +2495,17 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         }
     }, []);
 
+    const directorRevision = useRef(0);
     const handleDirectorProjectChange = useCallback(
-        (project: unknown) => {
+        async (project: unknown) => {
             if (!openDirectorNodeId) return;
+            const revision = ++directorRevision.current;
+            const directorProject = await resolveDirectorProject(project);
+            if (revision !== directorRevision.current) return;
             setNodes((prev) =>
                 prev.map((node) =>
                     node.id === openDirectorNodeId && node.type === CanvasNodeType.Director
-                        ? { ...node, metadata: { ...node.metadata, directorProject: project } }
+                        ? { ...node, metadata: { ...node.metadata, directorProject } }
                         : node,
                 ),
             );
@@ -2800,16 +2804,23 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             }
             if (node.type === CanvasNodeType.Video) {
                 if (!node.metadata?.content) return message.error("没有可保存的视频");
+                if (/^data:/i.test(node.metadata.content)) return message.error("视频尚未转存，请先下载原件");
                 addAsset({ kind: "video", title: node.metadata?.prompt?.slice(0, 24) || "画布视频", coverUrl: "", tags: [], source: "Canvas", data: { url: node.metadata.content, storageKey: node.metadata.storageKey, width: node.width, height: node.height, bytes: node.metadata.bytes || 0, mimeType: node.metadata.mimeType || "video/mp4" }, metadata: { source: "canvas", nodeId: node.id, prompt: node.metadata?.prompt } });
                 message.success("已加入我的素材");
                 return;
             }
             if (!node.metadata?.content) return message.error("没有可保存的图片");
             try {
-                const stored = !node.metadata.storageKey && node.metadata.content.startsWith("blob:") ? await uploadImage(node.metadata.content, { localOnly: true }) : null;
-                const imageUrl = stored?.url || node.metadata.content;
-                const storageKey = stored?.storageKey || node.metadata.storageKey;
-                const dataUrl = storageKey ? "" : imageUrl;
+                const content = node.metadata.content;
+                const key = node.metadata.storageKey;
+                const inline = /^data:[^,]+;base64,/i.test(content);
+                let stored: UploadedImage | null = null;
+                if (!key && inline) stored = await autoSyncImage(content, nanoid());
+                else if (!key && /^(data|blob):/i.test(content)) stored = await uploadImage(content, { localOnly: true });
+                const imageUrl = stored?.url || (inline ? await resolveImageUrl(key) : content);
+                if (!imageUrl) return message.error("图片加入素材失败");
+                const storageKey = stored?.storageKey || key;
+                const dataUrl = storageKey && !imageUrl.startsWith("blob:") ? "" : imageUrl;
                 addAsset({
                     kind: "image",
                     title: node.metadata?.prompt?.slice(0, 24) || "画布图片",
@@ -5822,22 +5833,41 @@ async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {
     return references.every(Boolean) ? (references as ReferenceImage[]) : null;
 }
 
+async function resolveDirectorProject(value: unknown) {
+    const project = value as { assets?: { id: string; url?: string; storageKey?: string }[] };
+    if (!Array.isArray(project?.assets)) return value;
+    return { ...project, assets: await Promise.all(project.assets.map(async asset => {
+        if (asset.storageKey) return { ...asset, url: await resolveImageUrl(asset.storageKey, asset.url).catch(() => asset.url) };
+        const saved = asset.url && /^data:image\//i.test(asset.url) && await autoSyncImage(asset.url, "director:" + asset.id);
+        return saved ? { ...asset, url: saved.url, storageKey: saved.storageKey } : asset;
+    })) };
+}
+
 async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
     return Promise.all(
         nodes.map(async (node) => {
             const content = node.metadata?.content;
+            if (node.type === CanvasNodeType.Director && node.metadata?.directorProject)
+                return { ...node, metadata: { ...node.metadata, directorProject: await resolveDirectorProject(node.metadata.directorProject) } };
             if (node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) {
                 const { storageKey, videoEdit } = node.metadata || {};
-                if (!storageKey && !videoEdit?.storageKey) return node;
+                const saved = !storageKey && content && /^data:/i.test(content)
+                    ? await uploadMediaFile(content, node.type).catch(() => null) : null;
+                const edit = !videoEdit?.storageKey && videoEdit?.content && /^data:/i.test(videoEdit.content)
+                    ? videoEdit.content === content ? saved : await uploadMediaFile(videoEdit.content, "video").catch(() => null) : null;
+                if (!saved && !edit && !storageKey && !videoEdit?.storageKey) return node;
                 const next = { ...node.metadata };
+                if (saved) Object.assign(next, { content: saved.url, storageKey: saved.storageKey, mimeType: saved.mimeType, bytes: saved.bytes });
+                if (edit) next.videoEdit = { ...videoEdit, content: edit.url, storageKey: edit.storageKey };
                 if (storageKey) next.content = await resolveMediaUrl(storageKey, content);
                 if (videoEdit?.storageKey) next.videoEdit = { ...videoEdit, content: await resolveMediaUrl(videoEdit.storageKey, videoEdit.content) };
                 return { ...node, metadata: next };
             }
             if (!isCanvasImageNodeType(node.type) || (!content && !node.metadata?.storageKey)) return node;
             if (node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveImageUrl(node.metadata.storageKey, content) } };
-            if (!content || !content.startsWith("data:image/")) return node;
-            return { ...node, metadata: { ...node.metadata, ...imageMetadata(await uploadImage(content, { localOnly: true })) } };
+            if (!content || !/^data:/i.test(content)) return node;
+            const saved = await uploadImage(content, { localOnly: true }).catch(() => null);
+            return saved ? { ...node, metadata: { ...node.metadata, ...imageMetadata(saved) } } : node;
         }),
     );
 }
@@ -6505,7 +6535,7 @@ async function workflowVideoTask(task: WorkflowGenerationTask, token = useUserSt
     if (!token || useUserStore.getState().token !== token) throw new Error("登录状态已变化");
     const url = task.status === "succeeded" ? task.urls?.[0] || "" : "";
     const storageKey = comfyOutputStorageKey(url);
-    const video = url && !storageKey ? await uploadMediaFile(await downloadRemoteMedia(url), "workflow-video", undefined, token) : null;
+    const video = url && !storageKey ? await uploadMediaFile(/^data:/i.test(url) ? url : await downloadRemoteMedia(url), "workflow-video", undefined, token) : null;
     if (useUserStore.getState().token !== token) throw new Error("登录状态已变化");
     return { id: task.id, task_id: task.id, status: task.status === "succeeded" ? "completed" : task.status, progress: task.progress, video_url: video?.url || url, url: video?.url || url, storageKey: video?.storageKey || storageKey, error: task.error ? { message: task.error } : undefined };
 }
@@ -6514,7 +6544,7 @@ async function workflowAudioTask(task: WorkflowGenerationTask, token = useUserSt
     if (!token || useUserStore.getState().token !== token) throw new Error("登录状态已变化");
     const url = task.status === "succeeded" ? task.urls?.[0] || "" : "";
     const storageKey = comfyOutputStorageKey(url);
-    const audio = url && !storageKey ? await uploadMediaFile(await downloadRemoteMedia(url), "workflow-audio", undefined, token) : null;
+    const audio = url && !storageKey ? await uploadMediaFile(/^data:/i.test(url) ? url : await downloadRemoteMedia(url), "workflow-audio", undefined, token) : null;
     if (useUserStore.getState().token !== token) throw new Error("登录状态已变化");
     return { id: task.id, status: task.status === "succeeded" ? "completed" : task.status, progress: task.progress, audio_url: audio?.url || url, url: audio?.url || url, storageKey: audio?.storageKey || storageKey, mimeType: audio?.mimeType || "audio/mpeg", bytes: audio?.bytes || 0, error: task.error ? { message: task.error } : undefined };
 }

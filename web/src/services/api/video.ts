@@ -1,6 +1,7 @@
 import axios from "axios";
 import { nanoid } from "nanoid";
 import { readUCloudError } from "./ucloud";
+import { mediaLogCopy } from "./generation-logs";
 import { WorkflowRequestError } from "./workflow-generation";
 import { BrowserParameterTranslation, findParameterTranslation, normalizeTranslationAspectRatio, translationBody, translationHeaders, translationMediaAddress, type MatchedTranslation, type TranslationInput, type TranslationResult } from "./channel-parameter-translation";
 
@@ -36,7 +37,7 @@ export class VideoRequestError extends Error {
     constructor(message: string, detail?: unknown) {
         super(message);
         this.name = "VideoRequestError";
-        this.detail = formatErrorDetail(detail);
+        this.detail = detail == null ? "" : stringifyLogPayload(detail);
     }
 }
 
@@ -141,7 +142,7 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
         } else {
             Object.assign(body, { draft: true, resolution_name: "480p" });
         }
-        await createOptions.onRequest?.(JSON.stringify(summarizeVideoRequestBody(body)));
+        await createOptions.onRequest?.(stringifyLogPayload(summarizeVideoRequestBody(body)));
     }
     const startedAt = Date.now();
     try {
@@ -197,7 +198,7 @@ async function createTranslatedVideoTask(config: AiConfig, match: MatchedTransla
         },
     };
     if (options.draftTaskId || input.variables.mode === "draft") {
-        await options.onRequest?.(JSON.stringify(translationBody(config, input)));
+        await options.onRequest?.(stringifyLogPayload(translationBody(config, input)));
     }
     const startedAt = Date.now();
     let task: VideoResponse;
@@ -285,7 +286,7 @@ export async function pollCreatedVideoGenerationTask(config: AiConfig, task: Vid
         if (initialDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
         for (; ;) {
             const polled: VideoResponse = await pollOnce();
-            const video = polled.parameter_translation ? await syncGeneratedVideo(polled, config, true) : await cacheProtectedVideo(config, model, await cacheProtectedGeminiVideo(config, model, polled));
+            const video = polled.parameter_translation || /^data:/i.test(polled.video_url || polled.url || "") ? await syncGeneratedVideo(polled, config, true) : await cacheProtectedVideo(config, model, await cacheProtectedGeminiVideo(config, model, polled));
             onPoll?.(video);
             if (isFailedVideoStatus(video.status)) throw new VideoRequestError(video.error?.message || "视频生成失败", video);
             if (typeof video.progress === "number") onProgress?.(video.progress, video);
@@ -329,15 +330,18 @@ async function syncGeneratedVideo(task: VideoResponse, config: AiConfig, content
     const url = task.video_url || task.url || "";
     if (task.storageKey || isFailedVideoStatus(task.status) || (!isCompletedVideoStatus(task.status) && !url)) return task;
     if (task.parameter_translation && !url) return cacheProtectedVideo(config, config.model || config.videoModel, task);
-    const media = task.parameter_translation && url.startsWith("data:video/")
-        ? await uploadMediaFile(url, "generated-video", `video:${videoSyncKey(config, task)}`)
+    const media = /^data:/i.test(url)
+        ? await uploadMediaFile(url, "generated-video", `video:${videoSyncKey(config, task)}`).catch(() => null)
         : await autoSyncToCloud(`video:${videoSyncKey(config, task)}`, async () => {
             const model = config.model || config.videoModel;
             const cached = contentResolved ? task : await cacheProtectedGeminiVideo(config, model, await cacheProtectedVideo(config, model, task));
             if (cached.storageKey) return { url: cached.video_url || cached.url || url, storageKey: cached.storageKey };
             return url ? uploadRemoteMediaToServer(url, "video") : null;
         });
-    return media ? { ...task, url: media.url, video_url: media.url, storageKey: media.storageKey } : task;
+    if (!media) return task;
+    const data = (task as { data?: { url?: string }[] }).data;
+    if (Array.isArray(data) && data[0]?.url === url && /^data:/i.test(url)) task = { ...task, data: [{ ...data[0], url: media.url }, ...data.slice(1)] } as VideoResponse;
+    return { ...task, url: media.url, video_url: media.url, storageKey: media.storageKey };
 }
 
 export async function listVideoGenerationTasks(config: AiConfig) {
@@ -518,14 +522,18 @@ async function createVideoRequestBody(config: AiConfig, model: string, prompt: s
     return body;
 }
 
+function referenceInputUrl(url: string, storageKey?: string) {
+    return url.startsWith("blob:") && storageKey?.includes(":inline:") ? translationMediaAddress(url) : url;
+}
+
 async function createArkSeedanceVideoRequestBody(config: AiConfig, model: string, prompt: string, input: Required<VideoReferenceInput>) {
     const [images, firstFrame, lastFrame] = await Promise.all([
         Promise.all(input.references.map(imageToAgnesReference)),
         input.firstFrame ? imageToAgnesReference(input.firstFrame) : "",
         input.lastFrame ? imageToAgnesReference(input.lastFrame) : "",
     ]);
-    const videos = input.videoReferences.map((item) => item.url).filter(Boolean);
-    const audios = input.audioReferences.map((item) => item.url).filter(Boolean);
+    const [videos, audios] = await Promise.all([input.videoReferences, input.audioReferences].map(items =>
+        Promise.all(items.filter(item => item.url).map(item => referenceInputUrl(item.url, item.storageKey)))));
     return {
         model,
         prompt,
@@ -693,11 +701,11 @@ async function elementReferenceToInputUrl(reference: VideoElementReference) {
             const publicUrl = publicHttpUrl(url);
             if (publicUrl) return publicUrl;
         }
-        if (reference.dataUrl) return reference.dataUrl;
+        if (reference.dataUrl && !reference.storageKey?.startsWith("image:inline:")) return reference.dataUrl;
         return imageToDataUrl({ dataUrl: reference.dataUrl || reference.url || resolvedUrl, storageKey: reference.storageKey });
     }
     const resolvedUrl = await resolveMediaUrl(reference.storageKey, reference.url || "");
-    return publicHttpUrl(resolvedUrl) || publicHttpUrl(reference.url) || resolvedUrl || reference.url || "";
+    return referenceInputUrl(publicHttpUrl(resolvedUrl) || publicHttpUrl(reference.url) || resolvedUrl || reference.url || "", reference.storageKey);
 }
 
 function normalizeKlingV26AspectRatio(value: string) {
@@ -935,7 +943,7 @@ function geminiVideoUri(value: unknown, depth = 0): string {
 
 async function cacheProtectedGeminiVideo(config: AiConfig, model: string, task: VideoResponse) {
     const url = task.video_url || task.url || "";
-    if (!isGeminiConfig(config, model) || !isCompletedVideoStatus(task.status) || task.storageKey || !url) return task;
+    if (!isGeminiConfig(config, model) || !isCompletedVideoStatus(task.status) || task.storageKey || !url || /^data:/i.test(url)) return task;
     const localTaskId = task.id || task.task_id || "";
     const response = await fetch(
         usesAccountProxy(config) ? `${aiApiUrl(config, `/videos/${encodeURIComponent(localTaskId)}/content`)}?model=${encodeURIComponent(model)}` : url,
@@ -1006,51 +1014,20 @@ function summarizeVideoRequestBody(value: unknown) {
     return value;
 }
 
-function formatErrorDetail(detail: unknown) {
-    if (detail == null) return "";
-    if (typeof detail === "string") return detail;
-    try {
-        return JSON.stringify(detail, null, 2);
-    } catch {
-        return String(detail);
-    }
-}
-
 function stringifyLogPayload(value: unknown) {
-    if (typeof value === "string") return value;
+    if (typeof value === "string") return mediaLogCopy(value, true);
     try {
-        const cloned = JSON.parse(JSON.stringify(value)) as unknown;
-        redactLogMedia(cloned);
-        return JSON.stringify(cloned, null, 2);
+        return JSON.stringify(mediaLogCopy(value, true), null, 2);
     } catch {
-        return String(value || "");
+        return "";
     }
 }
 
-function redactLogMedia(value: unknown) {
-    if (!value || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-        value.forEach(redactLogMedia);
-        return;
-    }
-    const record = value as Record<string, unknown>;
-    for (const key of Object.keys(record)) {
-        const item = record[key];
-        if (typeof item === "string" && (item.startsWith("data:image/") || item.startsWith("data:video/") || item.startsWith("data:audio/") || item.includes("data:image/") || item.includes("data:video/") || item.includes("data:audio/") || item.length > 2048 && looksLikeBase64(item))) {
-            record[key] = `[redacted media/string len=${item.length}]`;
-            continue;
-        }
-        redactLogMedia(item);
-    }
-}
-
-function looksLikeBase64(value: string) {
-    return /^[A-Za-z0-9+/=]+$/.test(value.slice(0, 200));
-}
 
 function normalizeVideoResponse(value: unknown): VideoResponse {
     const record = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
     const id = firstString(record.id, record.request_id, record.task_id, record.video_id, firstTaskId(record));
+    const result = Array.isArray(record.data) && isCompletedVideoStatus(firstString(record.status, record.state, record.task_status)) ? record.data[0]?.url : "";
     return {
         ...(record as VideoResponse),
         id,
@@ -1062,7 +1039,7 @@ function normalizeVideoResponse(value: unknown): VideoResponse {
         userChannelId: firstString(record.userChannelId, record.user_channel_id),
         channelName: firstString(record.channelName, record.channel_name),
         status: firstString(record.status, record.state, record.task_status),
-        video_url: firstString(record.video_url, record.videoUrl, record.remixed_from_video_id, record.output_url, record.download_url, firstVideoUrl(record)),
+        video_url: firstString(record.video_url, record.videoUrl, record.remixed_from_video_id, record.output_url, record.download_url, firstVideoUrl(record), /^data:(video\/|application\/octet-stream;)/i.test(result) ? result : ""),
         progress: typeof record.progress === "number" ? record.progress : (typeof record.progress === "string" ? parseFloat(record.progress) : undefined),
     };
 }

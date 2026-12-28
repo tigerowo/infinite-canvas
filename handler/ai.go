@@ -379,12 +379,12 @@ func summarizeAIRequest(body []byte, contentType string, redactVideoFrames ...bo
 	}
 	var payload any
 	if err := json.Unmarshal(body, &payload); err == nil {
-		redactLargeImages(&payload, len(redactVideoFrames) > 0 && redactVideoFrames[0])
+		payload = service.RedactRequestMedia(payload, len(redactVideoFrames) > 0 && redactVideoFrames[0])
 		if encoded, err := json.MarshalIndent(payload, "", "  "); err == nil {
 			return string(encoded)
 		}
 	}
-	return string(body)
+	return service.RedactInlineMedia(string(body))
 }
 
 func summarizeQueryParams(values map[string][]string) string {
@@ -414,7 +414,7 @@ func summarizeMultipartAIRequest(body []byte, contentType string) string {
 	}
 	summary["files"] = files
 	encoded, _ := json.MarshalIndent(summary, "", "  ")
-	return string(encoded)
+	return service.RedactInlineMedia(string(encoded))
 }
 
 func readUpstreamAIErrorMessage(body []byte, statusCode int) string {
@@ -446,33 +446,6 @@ func readUpstreamAIErrorMessage(body []byte, statusCode int) string {
 		return fmt.Sprintf("AI 接口请求失败：%d", statusCode)
 	}
 	return "AI 接口请求失败"
-}
-
-func redactLargeImages(value *any, redactVideoFrames bool) {
-	switch typed := (*value).(type) {
-	case map[string]any:
-		if redactVideoFrames {
-			if inline, ok := typed["inlineData"].(map[string]any); ok {
-				mimeType, _ := inline["mimeType"].(string)
-				if data, ok := inline["data"].(string); ok && strings.HasPrefix(mimeType, "image/") {
-					inline["data"] = fmt.Sprintf("[redacted media/string len=%d]", len(data))
-				}
-			}
-		}
-		for key, item := range typed {
-			if text, ok := item.(string); ok && (strings.HasPrefix(text, "data:image/") || strings.HasPrefix(text, "data:video/") || strings.HasPrefix(text, "data:audio/") || len(text) > 2048 && looksLikeBase64(text)) {
-				typed[key] = fmt.Sprintf("[redacted media/string len=%d]", len(text))
-				continue
-			}
-			redactLargeImages(&item, redactVideoFrames)
-			typed[key] = item
-		}
-	case []any:
-		for index, item := range typed {
-			redactLargeImages(&item, redactVideoFrames)
-			typed[index] = item
-		}
-	}
 }
 
 func looksLikeBase64(value string) bool {

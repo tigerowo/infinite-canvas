@@ -1,10 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +17,112 @@ import (
 )
 
 const generationLogLimit = 1000
+
+var inlineMedia = regexp.MustCompile(`(?i)data:[^,\s"]+;base64,[a-z0-9+/]+={0,2}`)
+var mediaPrefix = regexp.MustCompile(`(?i)^data:[^,\s"]+;base64$`)
+var mediaJSON = regexp.MustCompile(`\{|\[\s*[\[{"]`)
+
+func ValidMediaBase64(s string) bool {
+	enc := base64.RawStdEncoding
+	if strings.HasSuffix(s, "=") { enc = base64.StdEncoding }
+	b, err := enc.DecodeString(s)
+	return err == nil && len(b) != 0
+}
+
+func RedactInlineMedia(s string) string {
+	if !strings.Contains(s, ";") { return s }
+	if head, body, ok := strings.Cut(s, ","); ok && mediaPrefix.MatchString(head) && ValidMediaBase64(body) {
+		return fmt.Sprintf("[redacted media/string len=%d]", len(s))
+	}
+	return inlineMedia.ReplaceAllStringFunc(s, func(m string) string {
+		_, body, _ := strings.Cut(m, ",")
+		if !ValidMediaBase64(body) { return m }
+		return fmt.Sprintf("[redacted media/string len=%d]", len(m))
+	})
+}
+
+// 摘要可脱敏，原件未转存时拒写。正文、提示词、脚本不作媒体解析。
+func prepareStoredMedia(raw *json.RawMessage) error {
+	if !bytes.Contains(*raw, []byte(";")) && !bytes.Contains(*raw, []byte(`\u00`)) && !bytes.Contains(*raw, []byte("inlineData")) { return nil }
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(*raw))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil { return err }
+	state := mediaScan{}
+	state.visit(root, "", false)
+	if state.blocked { return safeMessageError{message: "媒体未转存，请先保存原件"} }
+	if !state.changed { return nil }
+	b, err := json.Marshal(root)
+	if err == nil { *raw = b }
+	return err
+}
+
+type mediaScan struct{ blocked, changed, request, frames bool }
+
+func RedactRequestMedia(value any, frames bool) any {
+	state := mediaScan{request: true, frames: frames}
+	return state.visit(value, "", true)
+}
+
+func (s *mediaScan) visit(value any, field string, summary bool) any {
+	switch v := value.(type) {
+	case map[string]any:
+		if data, ok := v["data"].(string); field == "inlineData" && summary && (!s.request || s.frames) && ok && ValidMediaBase64(data) {
+			v["data"], s.changed = "[redacted]", true
+			if s.request { v["data"] = fmt.Sprintf("[redacted media/string len=%d]", len(data)) }
+		}
+		for k, child := range v {
+			if text, ok := child.(string); s.request && ok && len(text) > 2048 && looksLikeLogBase64(text[:200]) {
+				v[k] = fmt.Sprintf("[redacted media/string len=%d]", len(text))
+				continue
+			}
+			if !s.request && k == "metadata" && v["type"] == "text" { continue }
+			switch k {
+			case "text", "title", "prompt", "negativePrompt", "channelTranslations":
+				if !s.request { continue }
+			case "task", "request_body", "error", "errors", "errorDetail", "errorDetails", "error_detail", "videoTaskTranslation", "translationSnapshot", "thumbnails":
+				v[k] = s.visit(child, k, true)
+				continue
+			case "content":
+				if !summary && field != "metadata" && field != "videoEdit" && field != "mediaSize" { continue }
+			}
+			v[k] = s.visit(child, k, summary)
+		}
+	case []any:
+		for i, item := range v { v[i] = s.visit(item, field, summary) }
+	case string:
+		if !summary {
+			switch field {
+			case "content", "url", "urls", "dataUrl", "coverUrl", "imageUrl", "imageUrls", "videoUrl", "audioUrl", "image_url", "image_urls", "video_url", "audio_url", "references", "firstFrame", "lastFrame", "videoReferences", "audioReferences":
+				s.blocked = s.blocked || RedactInlineMedia(v) != v
+			}
+			return v
+		}
+		if !s.request && (strings.Contains(v, "inlineData") || strings.Contains(v, `\/`)) {
+			var out strings.Builder
+			for pos := mediaJSON.FindStringIndex(v); pos != nil; pos = mediaJSON.FindStringIndex(v) {
+				out.WriteString(v[:pos[0]])
+				v = v[pos[0]:]
+				var nested any
+				dec := json.NewDecoder(strings.NewReader(v))
+				dec.UseNumber()
+				if dec.Decode(&nested) != nil {
+					out.WriteByte(v[0])
+					v = v[1:]
+					continue
+				}
+				b, _ := json.Marshal(s.visit(nested, field, true))
+				out.Write(b)
+				v = v[dec.InputOffset():]
+			}
+			v = out.String() + v
+		}
+		clean := RedactInlineMedia(v)
+		s.changed = s.changed || clean != v
+		return clean
+	}
+	return value
+}
 
 func CurrentUserVideoGenerationLogs(ctx context.Context) ([]json.RawMessage, error) {
 	user, ok := UserFromContext(ctx)
@@ -28,23 +137,18 @@ func CurrentUserVideoGenerationLogs(ctx context.Context) ([]json.RawMessage, err
 	return videoGenerationPayloads(logs), nil
 }
 
+func DeletedGenerationLogKeys(ctx context.Context, video bool) ([]string, error) {
+	user, ok := UserFromContext(ctx)
+	if !ok || user.ID == "" { return nil, errors.New("请先登录") }
+	if video { return repository.DeletedGenerationLogKeys(user.ID, &model.VideoGenerationLog{}) }
+	return repository.DeletedGenerationLogKeys(user.ID, &model.ImageGenerationLog{})
+}
+
 func SaveCurrentUserVideoGenerationLogs(ctx context.Context, raws []json.RawMessage) ([]json.RawMessage, error) {
 	user, ok := UserFromContext(ctx)
-	if !ok || user.ID == "" {
-		return nil, errors.New("请先登录")
-	}
+	if !ok || user.ID == "" { return nil, errors.New("请先登录") }
 	cleanupGenerationLogs()
-	logs := make([]model.VideoGenerationLog, 0, len(raws))
-	for _, raw := range raws {
-		log := videoGenerationLogFromPayload(raw)
-		if log.ID != "" {
-			logs = append(logs, log)
-		}
-	}
-	if err := repository.UpsertVideoGenerationLogs(user.ID, logs); err != nil {
-		return nil, err
-	}
-	return videoGenerationPayloads(logs), nil
+	return saveGenerationLogs(user.ID, raws, videoGenerationLogFromPayload, repository.UpsertVideoGenerationLogs)
 }
 
 func DeleteCurrentUserVideoGenerationLog(ctx context.Context, id string) error {
@@ -78,21 +182,9 @@ func CurrentUserImageGenerationLogs(ctx context.Context) ([]json.RawMessage, err
 
 func SaveCurrentUserImageGenerationLogs(ctx context.Context, raws []json.RawMessage) ([]json.RawMessage, error) {
 	user, ok := UserFromContext(ctx)
-	if !ok || user.ID == "" {
-		return nil, errors.New("请先登录")
-	}
+	if !ok || user.ID == "" { return nil, errors.New("请先登录") }
 	cleanupGenerationLogs()
-	logs := make([]model.ImageGenerationLog, 0, len(raws))
-	for _, raw := range raws {
-		log := imageGenerationLogFromPayload(raw)
-		if log.ID != "" {
-			logs = append(logs, log)
-		}
-	}
-	if err := repository.UpsertImageGenerationLogs(user.ID, logs); err != nil {
-		return nil, err
-	}
-	return imageGenerationPayloads(logs), nil
+	return saveGenerationLogs(user.ID, raws, imageGenerationLogFromPayload, repository.UpsertImageGenerationLogs)
 }
 
 func DeleteCurrentUserImageGenerationLog(ctx context.Context, id string) error {
@@ -140,8 +232,21 @@ func imageGenerationPayloads(logs []model.ImageGenerationLog) []json.RawMessage 
 	return result
 }
 
-func videoGenerationLogFromPayload(raw json.RawMessage) model.VideoGenerationLog {
-	record := parseGenerationLogRecord(raw)
+func saveGenerationLogs[T any](userID string, raws []json.RawMessage, parse func(json.RawMessage, map[string]any) T, save func(string, []T) error) ([]json.RawMessage, error) {
+	logs := make([]T, 0, len(raws))
+	result := make([]json.RawMessage, 0, len(raws))
+	for _, raw := range raws {
+		if err := prepareStoredMedia(&raw); err != nil { return nil, err }
+		record := parseGenerationLogRecord(raw)
+		if generationLogString(record["id"]) == "" { continue }
+		logs = append(logs, parse(raw, record))
+		result = append(result, raw)
+	}
+	if err := save(userID, logs); err != nil { return nil, err }
+	return result, nil
+}
+
+func videoGenerationLogFromPayload(raw json.RawMessage, record map[string]any) model.VideoGenerationLog {
 	task := generationLogRecord(record["task"])
 	video := generationLogRecord(record["video"])
 	current := now()
@@ -161,8 +266,7 @@ func videoGenerationLogFromPayload(raw json.RawMessage) model.VideoGenerationLog
 	}
 }
 
-func imageGenerationLogFromPayload(raw json.RawMessage) model.ImageGenerationLog {
-	record := parseGenerationLogRecord(raw)
+func imageGenerationLogFromPayload(raw json.RawMessage, record map[string]any) model.ImageGenerationLog {
 	task := generationLogRecord(record["task"])
 	image := firstGenerationLogRecord(record["image"], record["result"], record["output"])
 	current := now()
@@ -261,14 +365,7 @@ func migrateUserImageGenerationLogs(userID string) error {
 		_, saveErr := repository.SaveUserConfig(config)
 		return saveErr
 	}
-	logs := make([]model.ImageGenerationLog, 0, len(legacy.Logs))
-	for _, raw := range legacy.Logs {
-		log := imageGenerationLogFromPayload(raw)
-		if log.ID != "" {
-			logs = append(logs, log)
-		}
-	}
-	if err := repository.UpsertImageGenerationLogs(userID, logs); err != nil {
+	if _, err := saveGenerationLogs(userID, legacy.Logs, imageGenerationLogFromPayload, repository.UpsertImageGenerationLogs); err != nil {
 		return err
 	}
 	config.ImageHistory = ""

@@ -302,7 +302,10 @@ export async function pollCanvasAudioTaskStatus(taskId: string, signal?: AbortSi
 async function syncGeneratedAudio(task: CanvasAudioTask, resultId = task.started_at): Promise<CanvasAudioTask> {
     const url = task.audio_url || task.url || "";
     if (task.status !== "completed" || !url || task.storageKey) return task;
-    const media = await autoSyncToCloud(`audio:${task.id}:${resultId}`, () => uploadRemoteMediaToServer(url, "media"));
+    const key = `audio:${task.id}:${resultId}`;
+    const media = /^data:/i.test(url)
+        ? await uploadMediaFile(url, "audio", key).catch(() => null)
+        : await autoSyncToCloud(key, () => uploadRemoteMediaToServer(url, "media"));
     return media ? { ...task, url: media.url, audio_url: media.url, storageKey: media.storageKey, bytes: media.bytes, mimeType: media.mimeType } : task;
 }
 

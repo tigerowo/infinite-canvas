@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { App, Button, Checkbox, Drawer, Empty, Image, Input, Modal, Segmented, Tag, Typography } from "antd";
-import localforage from "localforage";
+import { imageLogStore as logStore, categoryStore, readyGenerationHistory } from "@/lib/localforage-storage";
 import { saveAs } from "file-saver";
 
 import { ImageSettingsPanel, imageFormatLabel, imageQualityLabel, imageSizeLabel, imageSizeOptions } from "@/components/image-settings-panel";
@@ -52,8 +52,8 @@ import { formatBytes, formatDuration, getDataUrlByteSize, imageMime, readImageMe
 import { ImageRequestError, batchCanvasImageTaskStatus, createCanvasImageTask, deleteCanvasImageTask, listCanvasImageTasks, requestEdit, requestGeneration, type CanvasImageTask } from "@/services/api/image";
 import { comfyOutputStorageKey, getWorkflowTask, isRetryableWorkflowError, submitWorkflowTask } from "@/services/api/workflow-generation";
 import { parseWorkflowRef, type WorkflowRef } from "@/lib/workflow-channel";
-import { deleteImageGenerationLogs, fetchImageGenerationLogs, saveImageGenerationLogs } from "@/services/api/generation-logs";
-import { deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, getImagePreviewRevision, imageToDataUrl, previewUrlFor, readRemoteImageFile, resolveImageUrl, subscribeImagePreviews, uploadImage, uploadRemoteImageToServer } from "@/services/image-storage";
+import { reconcileGenerationLogs, deleteImageGenerationLogs, fetchImageGenerationLogs, saveImageGenerationLogs } from "@/services/api/generation-logs";
+import { deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, getImageBlob, getImagePreviewRevision, maybeUploadImageToServer, imageToDataUrl, previewUrlFor, readRemoteImageFile, resolveImageUrl, subscribeImagePreviews, uploadImage, uploadRemoteImageToServer } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useStudioInputs } from "@/hooks/use-studio-inputs";
 import { useUserStore } from "@/stores/use-user-store";
@@ -94,6 +94,7 @@ type GenerationResult = {
 };
 
 type GenerationLog = {
+    localOwner?: string;
     id: string;
     createdAt: number;
     title: string;
@@ -137,8 +138,6 @@ const WORKBENCH_LAYOUT_KEY = "infinite-canvas:image-workbench-layout";
 const RESULT_VIEW_MODE_KEY = "infinite-canvas:image-result-view-mode";
 const IMAGE_TASK_POLL_INTERVAL_MS = 10000;
 const WORKFLOW_BUTTON_POSITION_KEY = "infinite-canvas:workflow-button-position";
-const logStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
-const categoryStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_categories" });
 export default function ImagePage() {
     const { message, modal } = App.useApp();
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -251,6 +250,7 @@ export default function ImagePage() {
 
     useEffect(() => {
         if (!isUserReady) return;
+        if (!token) setResults([]);
         if (token) {
             void loadAccountImageHistory().then((items) => syncBackendImageTasks(items));
             return;
@@ -266,7 +266,7 @@ export default function ImagePage() {
 
     useEffect(() => {
         const context = pollContextRef.current;
-        if (!pendingLogCount || !context) return;
+        if (!pendingLogCount || !context?.token) return;
         pollPendingLogsOnce(logsRef.current, context);
         const timer = window.setInterval(() => pollPendingLogsOnce(logsRef.current, context), IMAGE_TASK_POLL_INTERVAL_MS);
         return () => window.clearInterval(timer);
@@ -638,7 +638,7 @@ export default function ImagePage() {
     };
 
     const saveResultToAssets = async (image: GeneratedImage, index: number) => {
-        const stored = image.storageKey
+        let stored = image.storageKey
             ? {
                   url: await resolveImageUrl(image.storageKey, image.dataUrl),
                   storageKey: image.storageKey,
@@ -648,6 +648,10 @@ export default function ImagePage() {
                   mimeType: image.mimeType || imageMime(image.dataUrl),
               }
             : await uploadImage(await imageToDataUrl(image));
+        if (image.storageKey?.startsWith("image:inline:")) {
+            const blob = await getImageBlob(image.storageKey);
+            if (blob) stored = await maybeUploadImageToServer(blob) ?? stored;
+        }
         addAsset({
             kind: "image",
             title: `生成结果 ${index + 1}`,
@@ -797,34 +801,24 @@ export default function ImagePage() {
         });
     };
 
-    const persistLoggedOutLogImages = async (log: GenerationLog): Promise<GenerationLog> => {
-        const images = log.images || [];
-        if (!images.some((image) => !image.storageKey && image.dataUrl?.startsWith("data:image/"))) return log;
-        const persistedImages = await Promise.all(
-            images.map(async (image) => {
-                if (image.storageKey || !image.dataUrl?.startsWith("data:image/")) return image;
-                try {
-                    const stored = await uploadImage(image.dataUrl, { localOnly: true });
-                    return { ...image, dataUrl: stored.url, storageKey: stored.storageKey, width: stored.width || image.width, height: stored.height || image.height, bytes: stored.bytes || image.bytes, mimeType: stored.mimeType || image.mimeType };
-                } catch {
-                    return image;
-                }
-            }),
-        );
-        return { ...log, images: persistedImages };
+    const persistLogImages = async (log: GenerationLog): Promise<GenerationLog> => {
+        if (!hasInlineImageData(log)) return log;
+        const images = await Promise.all(log.images.map(async image => {
+            if (image.storageKey || !/^data:/i.test(image.dataUrl)) return image;
+            const stored = await uploadImage(image.dataUrl, { localOnly: true }).catch(() => null);
+            if (!stored) return image;
+            return { ...image, dataUrl: stored.url, storageKey: stored.storageKey, width: stored.width || image.width, height: stored.height || image.height, bytes: stored.bytes || image.bytes, mimeType: stored.mimeType || image.mimeType };
+        }));
+        return { ...log, images };
     };
 
     const saveLog = async (log: GenerationLog, active: () => boolean = () => true) => {
         if (!active()) return;
-        const persistedLog = token ? log : await persistLoggedOutLogImages(log);
+        const persistedLog = await persistLogImages(log);
         if (!active()) return;
         const prevChain = saveLogChainRef.current;
         const nextChain = (async () => {
-            try {
-                await prevChain;
-            } catch {
-                // Ignore previous errors so the chain doesn't break permanently
-            }
+            await prevChain.catch(() => undefined);
             if (!active()) return;
             const storedLogs = await readStoredLogs();
             if (!active()) return;
@@ -837,6 +831,7 @@ export default function ImagePage() {
             if (!active()) return;
             await logStore.setItem(log.id, serializeLog(persistedLog));
             if (!active()) return;
+            if (hasInlineImageData(persistedLog)) return void message.error("图片未转存，请先下载原图");
             await persistImageHistory([persistedLog], categories);
         })();
         saveLogChainRef.current = nextChain;
@@ -845,7 +840,7 @@ export default function ImagePage() {
 
     const refreshLogs = async () => {
         const nextLogs = await readStoredLogs();
-        setLogs(nextLogs);
+        if (token === useUserStore.getState().token) setLogs(nextLogs);
         return nextLogs;
     };
     const refreshCategories = async () => setCategories(await readStoredCategories());
@@ -853,18 +848,21 @@ export default function ImagePage() {
     const loadAccountImageHistory = async () => {
         try {
             accountHistorySyncEnabledRef.current = true;
+            const remoteLogs = await fetchImageGenerationLogs<GenerationLog>(token);
+            if (token !== useUserStore.getState().token) return;
             const localLogs = await readStoredLogs();
             const storedCategories = await readStoredCategories();
-            const remoteLogs = await fetchImageGenerationLogs<GenerationLog>(token);
-            const mergedLogs = await mergeGenerationLogs(remoteLogs, localLogs);
+            if (token !== useUserStore.getState().token) return;
+            const mergedLogs = await reconcileGenerationLogs(token, "images", remoteLogs, localLogs, mergeGenerationLogs, serializeLog);
+            if (token !== useUserStore.getState().token) return;
             const categorized = withWorkflowLogCategories(mergedLogs, storedCategories);
-            await replaceStoredImageHistory(categorized.logs, categorized.categories);
+            await replaceStoredImageHistory(categorized.logs, categorized.categories, localLogs);
+            if (token !== useUserStore.getState().token) return;
             setCategories(categorized.categories);
             setLogs(categorized.logs);
             return categorized.logs;
         } catch {
-            // Keep local history available when account sync fails.
-            return undefined;
+            if (token === useUserStore.getState().token) return refreshLogs();
         }
     };
 
@@ -879,7 +877,7 @@ export default function ImagePage() {
         try {
             const tasks = await listCanvasImageTasks(currentConfig, ["image-workbench", "workflow"]);
             const recoverableTasks = tasks.filter(isRecoverableImageTask);
-            if (!recoverableTasks.length) return baseLogs || logsRef.current;
+            if (token !== useUserStore.getState().token || !recoverableTasks.length) return baseLogs || logsRef.current;
             const currentLogs = baseLogs || (await readStoredLogs());
             const mergedLogs = mergeBackendImageTasks(currentLogs, recoverableTasks, currentConfig);
             const taskIds = new Set(recoverableTasks.flatMap(imageTaskIdentityKeys));
@@ -929,7 +927,7 @@ export default function ImagePage() {
             const taskById = new Map(tasks.map((task) => [task.id, task]));
             await Promise.all(
                 pendingLogs.map(async (log) => {
-                    const logActive = () => !log.providerWorkflowRef || active();
+                    const logActive = () => useUserStore.getState().token === context.token && (!log.providerWorkflowRef || !context.signal.aborted);
                     if (!logActive()) return;
                     const task = taskById.get(imageLogTaskId(log));
                     if (!task) {
@@ -2688,7 +2686,10 @@ async function readStoredLogs() {
     if (typeof window === "undefined") return [];
     try {
         const values: GenerationLog[] = [];
+        await readyGenerationHistory();
+        const owner = useUserStore.getState().user?.id;
         await logStore.iterate<GenerationLog, void>((value) => {
+            if (value.localOwner && value.localOwner !== owner) return;
             values.push(value);
         });
         const logs = await Promise.all(values.map(normalizeLog));
@@ -2701,6 +2702,7 @@ async function readStoredLogs() {
 async function readStoredCategories() {
     if (typeof window === "undefined") return [];
     try {
+        await readyGenerationHistory();
         const value = await categoryStore.getItem<GenerationCategory[]>(CATEGORY_STORE_KEY);
         return Array.isArray(value) ? value.filter((item) => item.id && item.name).sort((a, b) => a.createdAt - b.createdAt) : [];
     } catch {
@@ -2708,10 +2710,11 @@ async function readStoredCategories() {
     }
 }
 
-async function replaceStoredImageHistory(logs: GenerationLog[], categories: GenerationCategory[]) {
+async function replaceStoredImageHistory(logs: GenerationLog[], categories: GenerationCategory[], previous: GenerationLog[]) {
     if (typeof window === "undefined") return;
-    await logStore.clear();
     await Promise.all(logs.map((log) => logStore.setItem(log.id, serializeLog(log))));
+    const keepIds = new Set(logs.map(log => log.id));
+    await Promise.all(previous.filter(log => !keepIds.has(log.id)).map(log => logStore.removeItem(log.id)));
     await categoryStore.setItem(CATEGORY_STORE_KEY, categories);
     await deleteUnusedImagePreviews(
         "image-result:",
@@ -2752,7 +2755,7 @@ function withWorkflowLogCategories(logs: GenerationLog[], categories: Generation
 }
 
 function hasInlineImageData(log: Partial<GenerationLog>) {
-    return [...(log.images || []), ...(log.references || [])].some((item) => item.dataUrl?.startsWith("data:image/"));
+    return log.images?.some((image) => !image.storageKey && /^data:/i.test(image.dataUrl)) ?? false;
 }
 
 function isClientImageTaskId(value?: string) {
@@ -2765,12 +2768,9 @@ function isLocalOnlyImageLog(log: GenerationLog) {
     return log.status !== "成功" || log.images.length > 0;
 }
 
-function shouldSyncImageLog(log: GenerationLog) {
-    return !isLocalOnlyImageLog(log);
-}
-
 function shouldPreserveLocalImageLogDuringRemoteMerge(log: GenerationLog, remoteKeys: Set<string>) {
-    if (!isLocalOnlyImageLog(log) && !(log.status === "生成中" && !log.images.length && !log.task)) return false;
+    if (!isLocalOnlyImageLog(log) && !(log.status === "生成中" && !log.images.length) && !hasInlineImageData(log) &&
+        !(log.status === "成功" && log.images.some(i => i.storageKey && i.dataUrl?.startsWith("blob:")))) return false;
     const keys = imageLogIdentityKeys(log);
     return !keys.length || !keys.some((key) => remoteKeys.has(key));
 }
@@ -2783,27 +2783,13 @@ async function mergeGenerationLogs(remoteLogs: GenerationLog[], localLogs: Gener
     return dedupeGenerationLogs([...normalizedRemote, ...preservedLocal]);
 }
 
-function mergeGenerationCategories(remoteCategories: GenerationCategory[], localCategories: GenerationCategory[]) {
-    const byId = new Map<string, GenerationCategory>();
-    [...remoteCategories, ...localCategories].forEach((category) => {
-        if (category.id && category.name) byId.set(category.id, category);
-    });
-    return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
-}
-
 async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog> {
-    const references = await Promise.all(
-        (log.references || []).map(async (item) => ({
-            ...item,
-            dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl),
-        })),
-    );
-    const images = await Promise.all(
-        (log.images || []).map(async (item) => {
-            const dataUrl = await resolveImageUrl(item.storageKey, item.dataUrl);
-            return { ...item, dataUrl };
-        }),
-    );
+    const resolve = async <T extends { storageKey?: string; dataUrl: string }>(item: T) =>
+        ({ ...item, dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl) });
+    const [references, images] = await Promise.all([
+        Promise.all((log.references || []).map(resolve)),
+        Promise.all((log.images || []).map(resolve)),
+    ]);
     const visibleImages = images.filter((image) => Boolean(image.dataUrl));
     if (!visibleImages.length && log.status === "成功") {
         const taskImageUrl = log.task?.image_url || log.task?.url || "";
@@ -2829,6 +2815,7 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
     const config = normalizeLogConfig(log);
     return {
         id: log.id || nanoid(),
+        localOwner: log.localOwner,
         createdAt: log.createdAt || Date.now(),
         title: log.title || log.model || "未命名",
         prompt: log.prompt || log.title || "",
@@ -2860,17 +2847,15 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
 
 function serializeLog(log: GenerationLog): GenerationLog {
     return {
-        ...log,
+        ...log, localOwner: log.localOwner ?? useUserStore.getState().user?.id ?? "",
         references: log.references.map((item) => ({ ...item, dataUrl: persistableImageUrl(item.dataUrl, item.storageKey) })),
-        images: log.images.map((image) => ({ ...image, dataUrl: persistableImageUrl(image.dataUrl, image.storageKey) })),
+        images: log.images.map((image) => ({ ...image, dataUrl: image.storageKey ? "" : image.dataUrl })),
         thumbnails: log.images.map((image) => persistableImageUrl(image.dataUrl, image.storageKey)),
     };
 }
 
 function persistableImageUrl(dataUrl?: string, storageKey?: string) {
-    if (storageKey) return "";
-    if (!dataUrl?.startsWith("data:image/")) return dataUrl || "";
-    return "";
+    return storageKey || /^data:/i.test(dataUrl || "") ? "" : dataUrl || "";
 }
 
 function normalizeLogConfig(log: Partial<GenerationLog>): GenerationLogConfig {

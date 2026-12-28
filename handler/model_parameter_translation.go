@@ -136,7 +136,8 @@ func serveParameterTranslationVideo(w http.ResponseWriter, r *http.Request, body
 			return true
 		}
 	}
-	logContext := aiLogContext{StartedAt: startedAt, Endpoint: "/videos", Method: http.MethodPost, Model: request.Model, Channel: channel, UserID: user.ID, UserDisplayName: firstNonEmpty(user.DisplayName, user.Username), Credits: credits, RequestBody: summarizeAIRequest(body, "application/json")}
+	requestSummary := summarizeAIRequest(body, "application/json", true)
+	logContext := aiLogContext{StartedAt: startedAt, Endpoint: "/videos", Method: http.MethodPost, Model: request.Model, Channel: channel, UserID: user.ID, UserDisplayName: firstNonEmpty(user.DisplayName, user.Username), Credits: credits, RequestBody: requestSummary}
 	result, err := translation.Send(r.Context(), "video", false, "")
 	logContext = parameterTranslationLog(logContext, translation)
 	if err != nil {
@@ -169,7 +170,7 @@ func serveParameterTranslationVideo(w http.ResponseWriter, r *http.Request, body
 		UserID: user.ID, UserDisplayName: logContext.UserDisplayName, Model: request.Model, ChannelID: channel.ID, UserChannelID: userChannelID, ChannelName: channel.Name,
 		Source: readVideoTaskSource(r), SourceID: readVideoTaskSourceID(r), ClientTaskID: readClientVideoTaskID(r), Status: result.Status, Progress: result.Progress,
 		Seconds: seconds, Size: size,
-		VideoURL: videoURL, RequestBody: string(body), ResponseBody: result.ResponseBody, Credits: credits, ParameterTranslationSnapshot: translation.Snapshot(*input, result),
+		VideoURL: videoURL, RequestBody: requestSummary, ResponseBody: result.ResponseBody, Credits: credits, ParameterTranslationSnapshot: translation.Snapshot(*input, result),
 	})
 	if err != nil {
 		if credits > 0 {

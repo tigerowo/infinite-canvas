@@ -1,11 +1,10 @@
-import localforage from "localforage";
+import { channelTranslations as storage, readyGenerationHistory } from "@/lib/localforage-storage";
 import { create } from "zustand";
 
 import { translationModelFields, type ChannelTranslation } from "@/lib/channel-parameter-translation";
 import { channelIdForActiveModel, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
 
-const storage = localforage.createInstance({ name: "infinite-canvas", storeName: "channel_translations" });
 let writeQueue = Promise.resolve();
 type AccountChannelFields = Record<string, Record<string, string[]>>;
 
@@ -32,6 +31,7 @@ export const useChannelTranslationStore = create<TranslationStore>((set, get) =>
         await writeQueue;
         const cached = get().accounts[accountId];
         if (cached) return cached;
+        await readyGenerationHistory();
         const records = (await storage.getItem<Record<string, string>>(encodeURIComponent(accountId))) || {};
         const parsedFields = await parseAccountFields(records);
         if (get().accounts[accountId]) return get().accounts[accountId];

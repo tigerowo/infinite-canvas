@@ -1,36 +1,34 @@
 "use client";
 
-import localforage from "localforage";
+import { mediaFiles as store } from "@/lib/localforage-storage";
 import { nanoid } from "nanoid";
 
 import { uploadAnonymousStorageFile } from "@/services/anonymous-storage";
-import { apiGet } from "@/services/api/request";
-import { autoSyncToCloud, canUseGlobalStorage, collectImageStorageKeys, deleteStoredImages as deleteStoredFiles, getProxyUrl, loadUserStorageProvider, toProviderPayload, type StorageConfig, type UserWebDAVStorageProvider } from "@/services/image-storage";
+import { getStorageObjectInfo } from "@/services/api/storage";
+export { clearStorageConfigCache } from "@/services/image-storage";
+import { inlineMediaBlob, autoSyncToCloud, canUseGlobalStorage, collectImageStorageKeys, deleteStoredImages as deleteStoredFiles, getProxyUrl, loadUserStorageProvider, toProviderPayload, loadStorageConfig, type UserWebDAVStorageProvider } from "@/services/image-storage";
 import { useUserStore } from "@/stores/use-user-store";
 
 export type UploadedFile = { url: string; storageKey: string; bytes: number; mimeType: string; width?: number; height?: number; durationMs?: number };
 
-const store = localforage.createInstance({ name: "infinite-canvas", storeName: "media_files" });
 const objectUrls = new Map<string, string>();
-let storageConfigPromise: Promise<StorageConfig> | null = null;
 
 export async function uploadMediaFile(input: string | Blob, prefix = "file", syncId?: string, tokenOverride?: string, studio?: string): Promise<UploadedFile> {
-    const blob = typeof input === "string" ? await (await fetch(input)).blob() : input;
+    const inline = typeof input === "string" && /^data:/i.test(input);
+    const blob = typeof input === "string" ? inlineMediaBlob(input) ?? await (await fetch(input)).blob() : input;
     const uploaded = await autoSyncToCloud(syncId || blob, async () => {
         const metadataUrl = blob.type.startsWith("video/") ? URL.createObjectURL(blob) : undefined;
         try {
-            return await uploadMediaBlobToServer(blob, input instanceof File ? input.name : prefix, metadataUrl, tokenOverride, studio);
+            const media = await uploadMediaBlobToServer(blob, input instanceof File ? input.name : prefix, metadataUrl, tokenOverride, studio);
+            if (inline && !media.url.startsWith("blob:")) await store.setItem(media.storageKey, blob).catch(console.warn);
+            return media;
         } finally {
             if (metadataUrl) URL.revokeObjectURL(metadataUrl);
         }
     });
     if (uploaded) return uploaded;
-    const storageKey = `${prefix}:${nanoid()}`;
-    await store.setItem(storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    const meta = blob.type.startsWith("video/") ? await readVideoMeta(url) : {};
-    return { url, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
+    const storageKey = `${prefix}:${inline && syncId ? "inline:" : ""}${nanoid()}`;
+    return cacheMedia({ storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream" }, blob);
 }
 
 export async function uploadAssetMediaFile(file: File, prefix = "asset-media"): Promise<UploadedFile> {
@@ -80,7 +78,7 @@ async function uploadMediaBlobToServer(blob: Blob, filename: string, metadataUrl
     if (!token) {
         if (!userProvider) throw new Error("请先登录后再同步媒体");
         const uploaded = await uploadAnonymousStorageFile<UploadedFile>(blob, filename, toProviderPayload(userProvider));
-        return cacheAnonymousMedia(uploaded, blob);
+        return cacheMedia(uploaded, blob);
     }
     const formData = new FormData();
     if (studio) formData.append("studio", studio);
@@ -96,24 +94,13 @@ async function uploadMediaBlobToServer(blob: Blob, filename: string, metadataUrl
 async function uploadWebDAVMediaDirect(blob: Blob, filename: string, provider: UserWebDAVStorageProvider, studio?: string): Promise<UploadedFile | null> {
     const direct = await import("@/services/webdav-direct-storage");
     const uploaded = await direct.persistDirectWebDAV(provider, blob, filename, studio);
-    return uploaded ? cacheAnonymousMedia(uploaded, blob) : null;
+    return uploaded ? cacheMedia(uploaded, blob) : null;
 }
 
-async function cacheAnonymousMedia(uploaded: UploadedFile, blob: Blob) {
-    await store.setItem(uploaded.storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(uploaded.storageKey, url);
+async function cacheMedia(uploaded: Omit<UploadedFile, "url">, blob: Blob): Promise<UploadedFile> {
+    const url = await setMediaBlob(uploaded.storageKey, blob);
     const meta = blob.type.startsWith("video/") ? await readVideoMeta(url) : {};
     return { ...uploaded, url, bytes: uploaded.bytes || blob.size, mimeType: uploaded.mimeType || blob.type || "application/octet-stream", ...meta };
-}
-
-async function loadStorageConfig() {
-    storageConfigPromise ||= apiGet<StorageConfig>("/api/storage/config");
-    return storageConfigPromise;
-}
-
-export function clearStorageConfigCache() {
-    storageConfigPromise = null;
 }
 
 export async function uploadMediaBlob(blob: Blob, filename: string): Promise<UploadedFile> {
@@ -124,6 +111,10 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
     if (!storageKey) return fallback;
     const cached = objectUrls.get(storageKey);
     if (cached) return cached;
+    const id = storageKey.startsWith("server:") && !storageKey.startsWith("server:webdav:") ? storageKey.slice(7) : "";
+    if (id && fallback && !fallback.startsWith("blob:") && !fallback.includes("direct=1") && !fallback.startsWith("/webdav-media/")) return fallback;
+    const info = id ? await getStorageObjectInfo(id).catch(() => null) : null;
+    if (info?.publicUrl) return info.publicUrl;
     const blob = await store.getItem<Blob>(storageKey).catch(() => null);
     if (blob) {
         const url = URL.createObjectURL(blob);
@@ -136,12 +127,7 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
         const direct = await import("@/services/webdav-direct-storage");
         return direct.directWebDAVMediaUrl(provider, direct.directWebDAVObjectKey(storageKey));
     }
-    if (storageKey.startsWith("server:")) {
-        const id = storageKey.slice("server:".length);
-        if (fallback && !fallback.startsWith("blob:") && !fallback.includes("direct=1") && !fallback.startsWith("/webdav-media/")) return fallback;
-        const { getStorageObjectInfo } = await import("@/services/api/storage");
-        const info = await getStorageObjectInfo(id).catch(() => null);
-        if (!info) return fallback;
+    if (id && info) {
         const provider = loadUserStorageProvider();
         if (info.direct && provider?.type === "webdav") {
             const direct = await import("@/services/webdav-direct-storage");
@@ -151,8 +137,7 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
                 if (!useUserStore.getState().token || !direct.isWebDAVDirectUnavailable(error)) throw error;
             }
         }
-        const url = info.publicUrl || `/api/files/${encodeURIComponent(id)}/content`;
-        return url;
+        return `/api/files/${encodeURIComponent(id)}/content`;
     }
     return fallback;
 }

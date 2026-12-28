@@ -1,12 +1,13 @@
 "use client";
 
 import { ChevronDown, Upload } from "lucide-react";
+import { nanoid } from "nanoid";
 import { useLayoutEffect, useRef, useState } from "react";
 import { App, AutoComplete, Button, Form, Input, Modal, Select, Space, Tag, Typography } from "antd";
 
 import { formatBytes, readFileAsDataUrl } from "@/lib/image-utils";
 import { uploadAssetMediaFile } from "@/services/file-storage";
-import { uploadImage } from "@/services/image-storage";
+import { autoSyncImage, uploadImage } from "@/services/image-storage";
 import { useAssetStore, type Asset, type AssetKind, type AudioAsset, type ImageAsset, type VideoAsset } from "@/stores/use-asset-store";
 
 type AssetFormValues = {
@@ -63,9 +64,18 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
 
     const saveAsset = async () => {
         const values = await form.validateFields();
+        const content = values.content?.trim() || "";
+        if (values.kind !== "text" && !content && !(values.kind === "image" ? imageDraft : mediaDraft)) {
+            const label = { image: "图片", video: "视频", audio: "音频" }[values.kind];
+            return message.error(`请选择${label}文件或填写${label} URL`);
+        }
+        const url = values.coverUrl?.trim() || "";
+        const cover = /^data:[^,]+;base64,/i.test(url) ? await autoSyncImage(url, nanoid()).catch(() => null) : undefined;
+        if (cover === null) return message.error("封面保存失败，请重试");
         const base = {
             title: values.title.trim(),
-            coverUrl: values.coverUrl?.trim() || (values.kind === "image" && imageDraft ? imageDraft.dataUrl : ""),
+            coverUrl: cover?.url || url || (values.kind === "image" && imageDraft ? imageDraft.dataUrl : ""),
+            coverStorageKey: cover?.storageKey || (url === asset?.coverUrl ? asset?.coverStorageKey : undefined),
             tags: values.tags || [],
             category: values.category?.trim(),
             source: values.source?.trim(),
@@ -73,41 +83,26 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
         };
 
         if (values.kind === "text") {
-            const nextAsset = { ...base, kind: "text" as const, data: { content: (values.content || "").trim() } };
+            const nextAsset = { ...base, kind: "text" as const, data: { content } };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         } else if (values.kind === "image") {
-            const url = (values.content || "").trim();
-            if (!imageDraft && !url) {
-                message.error("请选择图片文件或填写图片 URL");
-                return;
-            }
-            let data = imageDraft || { dataUrl: url, width: 0, height: 0, bytes: 0, mimeType: "image/*" };
+            let data = imageDraft || { dataUrl: content, width: 0, height: 0, bytes: 0, mimeType: "image/*" };
             if (!imageDraft) {
                 try {
-                    const blob = await (await fetch(url)).blob();
+                    const blob = await (await fetch(content)).blob();
                     const bitmap = await createImageBitmap(blob);
-                    data = { dataUrl: url, width: bitmap.width, height: bitmap.height, bytes: blob.size, mimeType: blob.type || "image/*" };
+                    data = { dataUrl: content, width: bitmap.width, height: bitmap.height, bytes: blob.size, mimeType: blob.type || "image/*" };
                     bitmap.close();
                 } catch {}
             }
             const nextAsset = { ...base, coverUrl: base.coverUrl || data.dataUrl, kind: "image" as const, data };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         } else if (values.kind === "video") {
-            const url = (values.content || "").trim();
-            if (!mediaDraft && !url) {
-                message.error("请选择视频文件或填写视频 URL");
-                return;
-            }
-            const data = (mediaDraft as VideoAsset["data"] | null) || { url, width: 0, height: 0, bytes: 0, mimeType: "video/mp4" };
+            const data = (mediaDraft as VideoAsset["data"] | null) || { url: content, width: 0, height: 0, bytes: 0, mimeType: "video/mp4" };
             const nextAsset = { ...base, kind: "video" as const, data };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         } else {
-            const url = (values.content || "").trim();
-            if (!mediaDraft && !url) {
-                message.error("请选择音频文件或填写音频 URL");
-                return;
-            }
-            const data = (mediaDraft as AudioAsset["data"] | null) || { url, mimeType: "audio/mpeg" };
+            const data = (mediaDraft as AudioAsset["data"] | null) || { url: content, mimeType: "audio/mpeg" };
             const nextAsset = { ...base, kind: "audio" as const, data };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         }
@@ -166,9 +161,11 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
                         <Form.Item name="title" label="标题" rules={[{ required: true, message: "请输入标题" }]}>
                             <Input size="large" placeholder="给素材起一个容易检索的名字" />
                         </Form.Item>
-                        <Form.Item name="coverUrl" label="封面 URL">
+                        <Form.Item label="封面 URL">
                             <Space.Compact className="w-full">
-                                <Input placeholder="可粘贴图片 URL，也可以上传本地封面" />
+                                <Form.Item name="coverUrl" noStyle>
+                                    <Input placeholder="可粘贴图片 URL，也可以上传本地封面" />
+                                </Form.Item>
                                 <Button icon={<Upload className="size-3.5" />} onClick={() => coverInputRef.current?.click()}>
                                     上传
                                 </Button>

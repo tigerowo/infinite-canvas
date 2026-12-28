@@ -143,6 +143,7 @@ type WorkflowTask = {
 };
 
 type ImageHistoryLog = {
+    localOwner?: string;
     id: string;
     createdAt: number;
     title: string;
@@ -2110,7 +2111,7 @@ async function ensureWorkflowCategory(name: string) {
 
 function serializeHistoryLog(log: ImageHistoryLog): ImageHistoryLog {
     return {
-        ...log,
+        ...log, localOwner: useUserStore.getState().user?.id ?? "",
         images: log.images.map((image) => ({ ...image, dataUrl: image.dataUrl?.startsWith("http") ? image.dataUrl : "" })),
         thumbnails: log.images.map((image) => (image.dataUrl?.startsWith("http") ? image.dataUrl : "")),
     };

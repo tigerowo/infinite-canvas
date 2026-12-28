@@ -6,7 +6,7 @@ import { App, Button, Empty, Input, Modal, Pagination, Spin, Tabs, Tag } from "a
 import { ImagePlus, Plus, Search, Upload } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { resolveStoredAsset, useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { fetchAssetLibrary, type AssetLibraryItem } from "@/services/api/assets";
 import { uploadAnonymousTemporaryFile } from "@/services/anonymous-storage";
 import { uploadAssetMediaFile } from "@/services/file-storage";
@@ -259,7 +259,11 @@ function MyAssetsTab({ onInsert }: { onInsert: (payload: InsertAssetPayload) => 
         setPage((v) => Math.min(v, maxPage));
     }, [filtered.length]);
 
-    const handleInsert = (asset: Asset) => {
+    const handleInsert = async (asset: Asset) => {
+        if (asset.kind === "image" && !asset.data.storageKey && /^data:/i.test(asset.data.dataUrl)) {
+            try { asset = await resolveStoredAsset(asset, true); }
+            catch { return message.error("参考图保存失败，请重试"); }
+        }
         if (asset.kind === "text") {
             onInsert({ kind: "text", content: asset.data.content, title: asset.title, assetId: asset.id, source: "asset" });
         } else {

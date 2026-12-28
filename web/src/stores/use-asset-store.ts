@@ -6,7 +6,7 @@ import { persist, type PersistStorage, type StorageValue } from "zustand/middlew
 import { nanoid } from "nanoid";
 import localforage from "localforage";
 import { localForageStorage } from "@/lib/localforage-storage";
-import { cleanupUnusedImages, collectImageStorageKeys, resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { cleanupUnusedImages, collectImageStorageKeys, resolveImageUrl, STORAGE_SYNC_FAILED_EVENT, uploadImage } from "@/services/image-storage";
 import { cleanupUnusedMedia, resolveMediaUrl } from "@/services/file-storage";
 import { fetchUserAssetData, syncUserAssetData } from "@/services/api/user-config";
 import { useUserStore } from "@/stores/use-user-store";
@@ -23,6 +23,7 @@ type AssetBase<T extends AssetKind> = {
     kind: T;
     title: string;
     coverUrl: string;
+    coverStorageKey?: string;
     tags: string[];
     category?: string;
     source?: string;
@@ -74,19 +75,20 @@ let syncTimer: number | null = null;
 
 type AssetSnapshot = { assets: Asset[] };
 
-async function resolveStoredAsset(asset: Asset): Promise<Asset> {
+export async function resolveStoredAsset(asset: Asset, localOnly = false): Promise<Asset> {
+    if (asset.coverStorageKey) asset = { ...asset, coverUrl: await resolveImageUrl(asset.coverStorageKey, asset.coverUrl).catch(() => asset.coverUrl) };
     if (asset.kind === "video" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
     if (asset.kind === "audio" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
     if (asset.kind !== "image") return asset;
     if (asset.data.storageKey)
         return {
             ...asset,
-            coverUrl: asset.coverUrl.startsWith("blob:") ? await resolveImageUrl(asset.data.storageKey, asset.coverUrl) : asset.coverUrl,
+            coverUrl: !asset.coverStorageKey && asset.coverUrl.startsWith("blob:") ? await resolveImageUrl(asset.data.storageKey, asset.coverUrl) : asset.coverUrl,
             data: { ...asset.data, dataUrl: await resolveImageUrl(asset.data.storageKey, asset.data.dataUrl) },
         };
-    if (!asset.data.dataUrl.startsWith("data:image/")) return asset;
-    const image = await uploadImage(asset.data.dataUrl);
-    return { ...asset, coverUrl: asset.coverUrl.startsWith("data:image/") ? image.url : asset.coverUrl, data: { ...asset.data, dataUrl: image.url, storageKey: image.storageKey, bytes: image.bytes, mimeType: image.mimeType } };
+    if (!/^data:/i.test(asset.data.dataUrl)) return asset;
+    const image = await uploadImage(asset.data.dataUrl, { localOnly });
+    return { ...asset, coverUrl: !asset.coverStorageKey && asset.coverUrl === asset.data.dataUrl ? image.url : asset.coverUrl, data: { ...asset.data, dataUrl: image.url, storageKey: image.storageKey, bytes: image.bytes, mimeType: image.mimeType } };
 }
 
 let lastPending: AssetStore["pending"];
@@ -146,7 +148,7 @@ export const useAssetStore = create<AssetStore>()(
                     const remote = await fetchUserAssetData<AssetSnapshot>(token);
                     const remoteAssets = await Promise.all(
                         (Array.isArray(remote?.assets) ? remote.assets : []).map((asset) =>
-                            asset.kind === "image" && asset.data.storageKey?.startsWith("image:") ? resolveStoredAsset(asset) : asset,
+                            asset.coverStorageKey || (asset.kind !== "text" && asset.data.storageKey && !asset.data.storageKey.startsWith("server:")) ? resolveStoredAsset(asset).catch(() => asset) : asset,
                         ),
                     );
                     if (token !== useUserStore.getState().token || token !== activeAssetSyncToken) return;
@@ -197,7 +199,8 @@ export const useAssetStore = create<AssetStore>()(
                             if (valid.length === items.length) throw new Error(missing);
                             return send(valid);
                         } catch (error) {
-                            if (!items.length || !(error instanceof Error) || ![missing, deleting].includes(error.message)) throw error;
+                            if (!items.length || !(error instanceof Error) || ![missing, deleting].includes(error.message) && !error.message.startsWith("媒体未转存")) throw error;
+                            if (error.message.startsWith("媒体未转存")) window.dispatchEvent(new CustomEvent(STORAGE_SYNC_FAILED_EVENT, { detail: error.message }));
                             if (!batch || (items.length === 1 && !drop.length && !hasEdits)) {
                                 (error.message === deleting ? retry : blocked).add(items[0].id);
                                 return;
@@ -240,7 +243,8 @@ export const useAssetStore = create<AssetStore>()(
                         await useAgentSkillStore.getState().loadSkills();
                         const skillStore = useAgentSkillStore.getState();
                         const localSkills = ownerToken ? await loadLocalAgentSkills() : [];
-                        const used = { assets: get().assets, projects: useCanvasStore.getState().projects, extra,
+                        const { useConfigStore } = await import("@/stores/use-config-store");
+                        const used = { assets: get().assets, projects: useCanvasStore.getState().projects, extra, elements: useConfigStore.getState().config.videoElementList,
                             skills: [...skillStore.systemSkills, ...skillStore.userSkills, ...localSkills] };
                         storageKeys = await cleanupUnusedImages(used, storageKeys, ownerToken, keys);
                         if (useUserStore.getState().token === ownerToken) await cleanupUnusedMedia(keys);
@@ -277,9 +281,10 @@ function saveAsset(id: string, asset?: Asset, patch?: Parameters<AssetStore["upd
     if (!old && !asset) return;
     const next = patch ? { ...old, ...patch, updatedAt: new Date().toISOString() } as Asset : asset;
     const edit = !!old && !!next && old.kind === next.kind && old.data === next.data &&
-        old.coverUrl === next.coverUrl && old.metadata === next.metadata;
+        old.coverUrl === next.coverUrl && old.coverStorageKey === next.coverStorageKey && old.metadata === next.metadata;
     const key = old && old.kind !== "text" && old.data.storageKey;
     const cleanup = key && (!next || next.kind === "text" || next.data.storageKey !== key) ? [key] : [];
+    if (old?.coverStorageKey && old.coverStorageKey !== next?.coverStorageKey) cleanup.push(old.coverStorageKey);
     const sync = token && user && (activeAssetSyncToken !== token || accountAssetSyncEnabled);
     const pending = { ...state.pending };
     if (sync) {

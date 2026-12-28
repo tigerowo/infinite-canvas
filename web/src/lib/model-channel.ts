@@ -73,6 +73,7 @@ export const presetChannelCards: PresetChannelCard[] = [
     { id: "tokendance", name: "TokenDance", protocol: "tokendance", baseUrl: "https://tokendance.space/gateway", icon: "https://tokendance.space/TokenDance%E5%93%81%E7%89%8C%E5%9B%BE%E6%A0%87-%E9%BB%91%E8%89%B2%E5%BA%95.svg", description: "稳定支持主流文图音视频模型，SD 2 mini 低至 0.09 元/秒", category: "recommended" },
     { id: "infistar", name: "无限星河", protocol: "openai", baseUrl: "https://infistar.cc", apiKeyUrl: "https://www.infistar.cc/register?aff=U7BN42KW&ref_source=link", icon: "https://infistar.cc/header-logo.svg", description: "品牌模型低至官方价 0.1 折", category: "recommended" },
     { id: "apimart", name: "APIMart", protocol: "apimart", baseUrl: "https://api.apimart.ai", apiKeyUrl: "https://apimart.ai/register?aff=fWMrEv", category: "recommended" },
+    { id: "grooroute", name: "GrooRoute", protocol: "openai", baseUrl: "https://grooroute.com", apiKeyUrl: "https://grooroute.com/sign-up?aff=TAHB", icon: "https://grooroute.com/grooroute/icon-192.png", description: "多模型 API 聚合，GPT / Claude / Gemini / 生图一站接入", category: "recommended" },
     { id: "autodl", name: "AutoDL", protocol: "autodl", baseUrl: "https://autodl.art", category: "recommended" },
     { id: "runninghub", name: "RunningHub", protocol: "runninghub", baseUrl: "https://www.runninghub.cn", category: "workflow" },
     { id: "comfyui", name: "ComfyUI", protocol: "comfyui", baseUrl: "", category: "workflow" },

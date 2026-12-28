@@ -4,7 +4,7 @@ import axios from "axios";
 import { AlertCircle, ArrowLeft, ArrowRight, BookOpen, CheckSquare, ChevronDown, ChevronUp, ClipboardPaste, CloudUpload, Copy, Download, FolderPlus, History, LoaderCircle, Music2, PanelBottom, PanelLeft, Plus, RotateCcw, SlidersHorizontal, Sparkles, Square, Trash2, Upload, VideoIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { App, Button, Checkbox, Empty, Input, Modal, Switch, Tag, Typography } from "antd";
-import localforage from "localforage";
+import { videoLogStore as logStore, readyGenerationHistory } from "@/lib/localforage-storage";
 import { nanoid } from "nanoid";
 import { saveAs } from "file-saver";
 
@@ -23,7 +23,7 @@ import { ARK_SEEDANCE_REFERENCE_LIMITS, boolConfig, isSeedanceVideoConfig, norma
 import { COGVIDEOX3_DURATIONS, isAgnesVideoV25Model, isCogVideoX3Model, modelKey, SEEDANCE_25_FLASH, normalizeCogVideoX3Duration, supportsVideoAudioGeneration, supportsVideoFrameReferences } from "@/lib/video-model-capabilities";
 import { deleteStoredMedia, downloadRemoteMedia, resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer } from "@/services/file-storage";
 import { deleteStoredImages, resolveImageUrl } from "@/services/image-storage";
-import { deleteVideoGenerationLogs, fetchVideoGenerationLogs, saveVideoGenerationLogs } from "@/services/api/generation-logs";
+import { reconcileGenerationLogs, deleteVideoGenerationLogs, fetchVideoGenerationLogs, saveVideoGenerationLogs } from "@/services/api/generation-logs";
 import { createVideoGenerationTask, deleteVideoGenerationTask, listVideoGenerationTasks, pollVideoGenerationTaskStatus, VIDEO_POLL_INTERVAL_MS, VideoRequestError, type VideoResponse } from "@/services/api/video";
 import { stopCanvasTask } from "@/services/api/canvas-tasks";
 import { comfyOutputStorageKey, getWorkflowTask, isRetryableWorkflowError, submitWorkflowTask, workflowMediaSource } from "@/services/api/workflow-generation";
@@ -76,6 +76,7 @@ type GenerationResult = {
 };
 
 type GenerationLog = {
+    localOwner?: string;
     id: string;
     createdAt: number;
     title: string;
@@ -115,7 +116,6 @@ const WORKBENCH_LAYOUT_KEY = "infinite-canvas:video-workbench-layout";
 const ZOE_REFERENCE_LIMITS = { ...ARK_SEEDANCE_REFERENCE_LIMITS, maxDurationMs: SEEDANCE_REFERENCE_LIMITS.maxDurationMs };
 const MAGI2_REFERENCE_LIMITS = { ...SEEDANCE_REFERENCE_LIMITS, videos: 5, audios: 5 };
 const HAPPYWAN_REFERENCE_LIMITS = { ...ARK_SEEDANCE_REFERENCE_LIMITS, images: 50, videos: 10, audios: 10, maxDurationMs: 45_000, totalDurationMs: 45_000 };
-const logStore = localforage.createInstance({ name: "infinite-canvas", storeName: "video_generation_logs" });
 export default function VideoPage() {
     const { message } = App.useApp();
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -261,6 +261,7 @@ export default function VideoPage() {
 
     useEffect(() => {
         if (!isUserReady) return;
+        if (!token) setResults([]);
         historySyncRef.current = (token ? loadAccountVideoHistory() : refreshLogs()).then((items) => syncBackendVideoTasks(items));
     }, [isUserReady, token]);
 
@@ -806,6 +807,7 @@ export default function VideoPage() {
     };
 
     const saveResultToAssets = (video: GeneratedVideo) => {
+        if (/^data:/i.test(video.url)) return message.error("视频尚未转存，请先下载原件");
         addAsset({
             kind: "video",
             title: "生成视频",
@@ -949,7 +951,7 @@ export default function VideoPage() {
 
     const refreshLogs = async () => {
         const nextLogs = await readStoredLogs();
-        setLogs(nextLogs);
+        if (token === useUserStore.getState().token) setLogs(nextLogs);
         return nextLogs;
     };
 
@@ -959,7 +961,7 @@ export default function VideoPage() {
         try {
             const tasks = await listVideoGenerationTasks(config);
             const recoverableTasks = tasks.filter(isRecoverableBackendVideoTask);
-            if (!recoverableTasks.length) return baseLogs || logsRef.current;
+            if (token !== useUserStore.getState().token || !recoverableTasks.length) return baseLogs || logsRef.current;
             const currentLogs = baseLogs || (await readStoredLogs());
             const mergedLogs = mergeBackendVideoTasks(currentLogs, recoverableTasks, config);
             const taskKeys = new Set(recoverableTasks.flatMap(videoTaskIdentityKeys));
@@ -975,20 +977,25 @@ export default function VideoPage() {
 
     const loadAccountVideoHistory = async () => {
         try {
-            const localLogs = await readStoredLogs();
             const remoteLogs = await fetchVideoGenerationLogs<GenerationLog>(token);
-            const mergedLogs = await mergeVideoLogs(remoteLogs, localLogs);
-            await replaceStoredVideoHistory(mergedLogs);
+            if (token !== useUserStore.getState().token) return;
+            const localLogs = await readStoredLogs();
+            if (token !== useUserStore.getState().token) return;
+            const mergedLogs = await reconcileGenerationLogs(token, "videos", remoteLogs, localLogs, mergeVideoLogs, serializeLog);
+            if (token !== useUserStore.getState().token) return;
+            await replaceStoredVideoHistory(mergedLogs, localLogs);
+            if (token !== useUserStore.getState().token) return;
             setLogs((value) => dedupeVideoLogs([...mergedLogs, ...value.filter((log) => log.status === "停止中" || log.status === "已停止")]));
             return mergedLogs;
         } catch {
-            // Keep local video history available when account sync fails.
-            return undefined;
+            if (token === useUserStore.getState().token) return refreshLogs();
         }
     };
 
     const persistVideoLog = async (log: GenerationLog) => {
         if (!token || !shouldSyncVideoLog(log)) return;
+        if (log.video && !log.video.storageKey && /^data:/i.test(log.video.url))
+            return void message.error("视频未转存，请先下载原件");
         const saving = videoTaskRunsRef.current.get(log.id)?.saving;
         if (saving) await saving;
         await saveVideoGenerationLogs(token, [serializeLog(log)]).catch(() => undefined);
@@ -1014,7 +1021,7 @@ export default function VideoPage() {
     };
 
     const pollPendingLogOnce = async (log: GenerationLog, resumeConfig: AiConfig, context: WorkflowPollContext) => {
-        const active = () => !context.signal.aborted && (!log.providerWorkflowRef || useUserStore.getState().token === context.token);
+        const active = () => !context.signal.aborted && useUserStore.getState().token === context.token;
         if (!active()) return;
         pollingLogIdsRef.current.add(log.id);
         const startedAt = log.createdAt || Date.now();
@@ -1044,11 +1051,12 @@ export default function VideoPage() {
                     setResults((value) => updateResultByLogId(value, log.id, { status: "failed", task, error: nextLog.error, errorDetail: nextLog.errorDetail, durationMs: nextLog.durationMs, lastPolledAt: nextLog.lastPolledAt }));
                     return;
                 }
-                const workflowVideo = workflowTask && !comfyOutputStorageKey(task.video_url || task.url || "") ? await downloadRemoteMedia(task.video_url || task.url || "") : null;
+                const workflowVideo = workflowTask && !task.storageKey ? workflowURL : "";
                 if (!active()) return;
-                const uploaded = workflowVideo ? await uploadMediaFile(workflowVideo, "workflow-video", undefined, context.token) : null;
+                const uploaded = workflowVideo ? await uploadMediaFile(/^data:/i.test(workflowVideo) ? workflowVideo : await downloadRemoteMedia(workflowVideo), "workflow-video", undefined, context.token) : null;
                 if (!active()) return;
                 const video = uploaded ? { ...videoFromTaskResponse(task, durationMs), url: uploaded.url, storageKey: uploaded.storageKey, bytes: uploaded.bytes, mimeType: uploaded.mimeType, width: uploaded.width || 1280, height: uploaded.height || 720 } : videoFromTaskResponse(task, durationMs);
+                if (uploaded) baseLog.task = { ...task, url: uploaded.url, video_url: uploaded.url, storageKey: uploaded.storageKey };
                 const nextLog = { ...baseLog, status: "成功" as const, video, error: undefined, errorDetail: undefined };
                 await finalizeGenerationLog(nextLog, active);
                 if (!active()) return;
@@ -2159,24 +2167,6 @@ function ReferenceThumbnailOverlay({ references, className = "" }: { references?
     );
 }
 
-function createResultFromSnapshot(id: string, snapshot: { text: string; config: AiConfig; references: ReferenceImage[]; firstFrame?: ReferenceImage | null; lastFrame?: ReferenceImage | null; videoReferences: ReferenceVideo[]; audioReferences: ReferenceAudio[]; taskCount?: number }, model: string, status: GenerationResult["status"], extra: Partial<GenerationResult> = {}): GenerationResult {
-    return {
-        id,
-        status,
-        createdAt: Date.now(),
-        prompt: snapshot.text,
-        model,
-        config: buildDisplayConfig(snapshot.config, model),
-        references: snapshot.references,
-        firstFrame: snapshot.firstFrame || null,
-        lastFrame: snapshot.lastFrame || null,
-        videoReferences: snapshot.videoReferences,
-        audioReferences: snapshot.audioReferences,
-        taskCount: snapshot.taskCount,
-        ...extra,
-    };
-}
-
 function createResultFromLog(log: GenerationLog, status: GenerationResult["status"]): GenerationResult {
     return {
         id: log.video?.id || log.id,
@@ -2234,12 +2224,11 @@ function formatLogTime(value: number) {
     return new Date(value).toLocaleString("zh-CN", { hour12: false });
 }
 
-async function replaceStoredVideoHistory(logs: GenerationLog[]) {
+async function replaceStoredVideoHistory(logs: GenerationLog[], previous: GenerationLog[]) {
     if (typeof window === "undefined") return;
     await persistStoredVideoLogs(logs);
     const keepIds = new Set(logs.map((log) => log.id));
-    const storedKeys = await logStore.keys();
-    await Promise.all(storedKeys.filter((key) => !keepIds.has(key)).map((key) => logStore.removeItem(key)));
+    await Promise.all(previous.filter(log => !keepIds.has(log.id)).map(log => logStore.removeItem(log.id)));
 }
 
 async function persistStoredVideoLogs(logs: GenerationLog[]) {
@@ -2257,6 +2246,11 @@ async function persistStoredVideoLogs(logs: GenerationLog[]) {
 async function mergeVideoLogs(remoteLogs: GenerationLog[], localLogs: GenerationLog[]) {
     const normalizedRemote = (await normalizeLogsSafely(remoteLogs)).filter(shouldSyncVideoLog);
     const normalizedLocal = await normalizeLogsSafely(localLogs);
+    const snapshots = new Map(normalizedLocal.filter(log => log.task?.translationSnapshot).map(log => [log.id, log.task!]));
+    for (const { id, task, status } of normalizedRemote) {
+        const saved = snapshots.get(id);
+        if (status === "生成中" && task?.translationSnapshot && saved?.id === task.id) task.translationSnapshot = saved.translationSnapshot;
+    }
     const remoteKeys = new Set(normalizedRemote.flatMap(videoLogIdentityKeys));
     const preservedLocal = normalizedLocal.filter((log) => shouldPreserveLocalLogDuringRemoteMerge(log, remoteKeys));
     return dedupeVideoLogs([...normalizedRemote, ...preservedLocal]);
@@ -2264,7 +2258,8 @@ async function mergeVideoLogs(remoteLogs: GenerationLog[], localLogs: Generation
 
 function shouldPreserveLocalLogDuringRemoteMerge(log: GenerationLog, remoteKeys: Set<string>) {
     if (log.status === "停止中" || log.status === "已停止") return true;
-    if (!isLocalClientVideoLog(log) && !(log.status === "生成中" && !log.video)) return false;
+    if (!isLocalClientVideoLog(log) && !(log.status === "生成中" && !log.video) &&
+        !(log.status === "成功" && /^(blob|data):/i.test(log.video?.url || ""))) return false;
     const keys = videoLogIdentityKeys(log);
     return !keys.length || !keys.some((key) => remoteKeys.has(key));
 }
@@ -2275,23 +2270,20 @@ function shouldSyncVideoLog(log: GenerationLog) {
 
 function dedupeVideoLogs(logs: GenerationLog[]) {
     const merged: GenerationLog[] = [];
+    // 键可能随合并改变，最早位置只用作下界，以当前记录确认第一个匹配。
+    const first = new Map<string, number>();
+    const identities: string[][] = [];
     for (const log of logs) {
-        const index = merged.findIndex((item) => videoLogsShareIdentity(item, log));
-        if (index < 0) {
-            merged.push(log);
-        } else {
-            merged[index] = mergeDuplicateVideoLog(merged[index], log);
-        }
+        const keys = videoLogIdentityKeys(log);
+        let i = first.get(log.id) ?? merged.length;
+        for (const key of keys) i = Math.min(i, first.get(key) ?? merged.length);
+        while (i < merged.length && !(log.id && merged[i].id === log.id) && !keys.some(k => identities[i].includes(k))) i++;
+        const current = merged[i];
+        merged[i] = current ? mergeDuplicateVideoLog(current, log) : log;
+        identities[i] = current ? videoLogIdentityKeys(merged[i]) : keys;
+        for (const key of [merged[i].id, ...identities[i]]) if (i < (first.get(key) ?? Infinity)) first.set(key, i);
     }
     return sortVideoLogs(merged);
-}
-
-function videoLogsShareIdentity(a: GenerationLog, b: GenerationLog) {
-    if (a.id && b.id && a.id === b.id) return true;
-    const aKeys = videoLogIdentityKeys(a);
-    if (!aKeys.length) return false;
-    const bKeys = new Set(videoLogIdentityKeys(b));
-    return aKeys.some((key) => bKeys.has(key));
 }
 
 function mergeDuplicateVideoLog(existing: GenerationLog, incoming: GenerationLog) {
@@ -2493,11 +2485,12 @@ function normalizeVideoIdentityKey(key?: string | null) {
 
 function videoTaskIdentityKeys(task?: VideoResponse | null) {
     const allowClientTaskId = hasBackendVideoTaskBinding(task);
-    const normalizeTaskKey = (key?: string | null) => {
-        const value = typeof key === "string" ? key.trim() : "";
-        return value && (allowClientTaskId || !isClientVideoTaskId(value)) ? value : "";
-    };
-    return Array.from(new Set([normalizeTaskKey(task?.id), normalizeTaskKey(task?.task_id), normalizeTaskKey(task?.video_id)].filter((key): key is string => Boolean(key))));
+    const keys: string[] = [];
+    for (const raw of [task?.id, task?.task_id, task?.video_id]) {
+        const key = typeof raw === "string" ? raw.trim() : "";
+        if (key && (allowClientTaskId || !isClientVideoTaskId(key)) && !keys.includes(key)) keys.push(key);
+    }
+    return keys;
 }
 
 function hasBackendVideoTaskBinding(task?: VideoResponse | null) {
@@ -2528,7 +2521,10 @@ function isLocalClientVideoLog(log: GenerationLog) {
 }
 
 function videoLogIdentityKeys(log: GenerationLog) {
-    return Array.from(new Set([...videoTaskIdentityKeys(log.task), normalizeVideoIdentityKey(log.video?.id)].filter((key): key is string => Boolean(key))));
+    const keys = videoTaskIdentityKeys(log.task);
+    const video = normalizeVideoIdentityKey(log.video?.id);
+    if (video && !keys.includes(video)) keys.push(video);
+    return keys;
 }
 
 function videoResultIdentityKeys(result: GenerationResult) {
@@ -2658,7 +2654,10 @@ async function readStoredLogs() {
     if (typeof window === "undefined") return [];
     try {
         const logs: GenerationLog[] = [];
+        await readyGenerationHistory();
+        const owner = useUserStore.getState().user?.id;
         await logStore.iterate<GenerationLog, void>((value) => {
+            if (value.localOwner && value.localOwner !== owner) return;
             logs.push(value);
         });
         return (await normalizeLogsSafely(logs)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
@@ -2668,56 +2667,30 @@ async function readStoredLogs() {
 }
 
 async function normalizeLogsSafely(logs: Array<Partial<GenerationLog>>) {
-    const normalized = await Promise.all(
-        logs.map(async (log) => {
-            try {
-                return await normalizeLog(log);
-            } catch {
-                return null;
-            }
-        }),
-    );
+    const normalized = await Promise.all(logs.map(log => normalizeLog(log).catch(() => null)));
     return normalized.filter((log): log is GenerationLog => Boolean(log));
 }
 
-async function safeResolveMediaUrl(storageKey: string, fallback: string) {
-    try {
-        return await resolveMediaUrl(storageKey, fallback);
-    } catch {
-        return fallback;
-    }
+async function safeResolveMediaUrl<T extends { storageKey?: string; url: string }>(item: T) {
+    if (!item.storageKey) return item;
+    const url = await resolveMediaUrl(item.storageKey, item.url).catch(() => item.url);
+    return { ...item, url };
 }
 
-async function safeResolveImageUrl(storageKey: string | undefined, fallback: string) {
-    try {
-        return await resolveImageUrl(storageKey, fallback);
-    } catch {
-        return fallback;
-    }
+async function safeResolveImageUrl<T extends { storageKey?: string; dataUrl: string }>(item: T) {
+    const dataUrl = await resolveImageUrl(item.storageKey, item.dataUrl).catch(() => item.dataUrl);
+    return { ...item, dataUrl };
 }
 
 async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog> {
-    const video = log.video?.storageKey ? { ...log.video, url: await safeResolveMediaUrl(log.video.storageKey, log.video.url) } : log.video;
-    const videoReferences = await Promise.all(
-        (log.videoReferences || []).map(async (item) => ({
-            ...item,
-            url: item.storageKey ? await safeResolveMediaUrl(item.storageKey, item.url) : item.url,
-        })),
-    );
-    const audioReferences = await Promise.all(
-        (log.audioReferences || []).map(async (item) => ({
-            ...item,
-            url: item.storageKey ? await safeResolveMediaUrl(item.storageKey, item.url) : item.url,
-        })),
-    );
-    const references = await Promise.all(
-        (log.references || []).map(async (item) => ({
-            ...item,
-            dataUrl: await safeResolveImageUrl(item.storageKey, item.dataUrl),
-        })),
-    );
-    const firstFrame = log.firstFrame ? { ...log.firstFrame, dataUrl: await safeResolveImageUrl(log.firstFrame.storageKey, log.firstFrame.dataUrl) } : null;
-    const lastFrame = log.lastFrame ? { ...log.lastFrame, dataUrl: await safeResolveImageUrl(log.lastFrame.storageKey, log.lastFrame.dataUrl) } : null;
+    const [video, videoReferences, audioReferences, references, firstFrame, lastFrame] = await Promise.all([
+        log.video && safeResolveMediaUrl(log.video),
+        Promise.all((log.videoReferences || []).map(safeResolveMediaUrl)),
+        Promise.all((log.audioReferences || []).map(safeResolveMediaUrl)),
+        Promise.all((log.references || []).map(safeResolveImageUrl)),
+        log.firstFrame ? safeResolveImageUrl(log.firstFrame) : null,
+        log.lastFrame ? safeResolveImageUrl(log.lastFrame) : null,
+    ]);
     const config = normalizeLogConfig(log);
     let task = log.task;
     const model = modelKey(log.model || config.videoModel);
@@ -2727,6 +2700,7 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
     }
     return {
         id: log.id || nanoid(),
+        localOwner: log.localOwner,
         createdAt: log.createdAt || Date.now(),
         title: log.title || log.model || "未命名",
         prompt: log.prompt || "",
@@ -2756,7 +2730,7 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
 
 function serializeLog(log: GenerationLog): GenerationLog {
     return {
-        ...log,
+        ...log, localOwner: log.localOwner ?? useUserStore.getState().user?.id ?? "",
         references: log.references.map((item) => ({ ...item, dataUrl: item.storageKey ? "" : item.dataUrl })),
         firstFrame: log.firstFrame?.storageKey ? { ...log.firstFrame, dataUrl: "" } : log.firstFrame,
         lastFrame: log.lastFrame?.storageKey ? { ...log.lastFrame, dataUrl: "" } : log.lastFrame,

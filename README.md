@@ -38,30 +38,6 @@
 <table>
   <tr>
     <td width="190" align="center">
-      <a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas" target="_blank" rel="noopener"><img src="assets/compshare.svg" width="163" alt="优云智算"></a>
-    </td>
-    <td>
-      <strong>优云智算｜高性价比 H3 视频生成</strong> 优云智算提供高性价比 H3 视频生成服务，涵盖文生视频、首尾帧及全能参考。支持最长 <strong>30s 视频、4K 画质</strong>，<strong>768P 仅 0.08 元/秒</strong>。支持 API 调用、企业高并发、自助开票。🎁 通过<a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas" target="_blank" rel="noopener noreferrer">专属链接注册</a>，即可领取免费赠送额度。
-    </td>
-  </tr>
-  <tr>
-    <td width="190" align="center">
-      <a href="https://mozhenzhen.com/go/infinite-canvas" target="_blank" rel="noopener"><img src="https://mozhenzhen.com/mzz-prototype/assets/brand-logo-full-dark.webp" width="163" alt="模真真"></a>
-    </td>
-    <td>
-      🐼 <strong>模真真｜AI 比价与验真</strong> 覆盖 2000+ 模型、35 万+ 渠道，可对比官方订阅、按量 API 和套餐价格。🛡️ 查 5000+ 中转站的用户口碑和 10 万份验真报告，识别套壳、降智。🧭 收录 1200+ 号商、2 万+ 商品，可比较成品号、代充和团队席位的价格、发货速度和售后质保。🎁 每天更新免费额度和优惠活动，另有公益站合集。查询免费，排名只看数据。👉 <a href="https://mozhenzhen.com/go/infinite-canvas">去模真真查询</a>
-    </td>
-  </tr>
-  <tr>
-    <td width="190" align="center">
-      <a href="https://tokendance.space/" target="_blank" rel="noopener"><img src="https://tokendance.space/TokenDance%E5%93%81%E7%89%8C%E5%9B%BE%E6%A0%87-%E9%BB%91%E8%89%B2%E5%BA%95.svg" width="163" alt="TokenDance 词元跳动"></a>
-    </td>
-    <td>
-      <strong>观猹 × TokenDance｜从产品诞生到持续增长</strong> 观猹是面向 AI 产品与 AI Builder 的产品社区和创新生态，帮助好产品找到真正懂它的用户。同时，<a href="https://tokendance.space/" target="_blank" rel="noopener noreferrer">TokenDance</a> 为开发者提供统一、低成本的多模型调用入口，并通过“百亿 Token 补贴”“开发者计划”等福利降低早期产品的模型调用成本。观猹与 TokenDance 希望让每一个想法都能更轻松地从 Demo 走向真实世界。
-    </td>
-  </tr>
-  <tr>
-    <td width="190" align="center">
       <a href="https://www.infistar.cc/register?aff=U7BN42KW&ref_source=link" target="_blank" rel="noopener"><img src="https://infistar.cc/header-logo.svg" width="163" alt="Infistar.cc 无限星河"></a>
     </td>
     <td>
@@ -82,6 +58,38 @@
     </td>
     <td>
       <strong>MiniMax H3 视频生成 API｜秘塔科技</strong> 秘塔科技提供高性价比的 MiniMax H3 视频生成服务：视频生成<strong>1分钱一秒</strong>，我们准备了<strong>8000张GPU</strong>支撑服务：<strong>768P 低至0.01元/秒，1080P 低至0.016元/秒</strong>。支持直出<strong>30秒视频</strong>、API 兼容 <strong>OpenAI 协议</strong>、<strong>ComfyUI</strong>，比本地部署还便宜。<strong>HappyWan 限时折扣：5.8折！</strong>🎁 通过 <a href="https://metaso.cn/minimax-h3/?s=tt" target="_blank" rel="noopener noreferrer">无限画布专属链接注册</a>，即可领取赠送额度及专属优惠。
+    </td>
+  </tr>
+  <tr>
+    <td width="190" align="center">
+      <a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas" target="_blank" rel="noopener"><img src="assets/compshare.svg" width="163" alt="优云智算"></a>
+    </td>
+    <td>
+      <strong>优云智算｜高性价比 H3 视频生成</strong> 优云智算提供高性价比 H3 视频生成服务，涵盖文生视频、首尾帧及全能参考。支持最长 <strong>30s 视频、4K 画质</strong>，<strong>768P 仅 0.08 元/秒</strong>。支持 API 调用、企业高并发、自助开票。🎁 通过<a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas" target="_blank" rel="noopener noreferrer">专属链接注册</a>，即可领取免费赠送额度。
+    </td>
+  </tr>
+  <tr>
+    <td width="190" align="center">
+      <a href="https://tokendance.space/" target="_blank" rel="noopener"><img src="https://tokendance.space/TokenDance%E5%93%81%E7%89%8C%E5%9B%BE%E6%A0%87-%E9%BB%91%E8%89%B2%E5%BA%95.svg" width="163" alt="TokenDance 词元跳动"></a>
+    </td>
+    <td>
+      <strong>观猹 × TokenDance｜从产品诞生到持续增长</strong> 观猹是面向 AI 产品与 AI Builder 的产品社区和创新生态，帮助好产品找到真正懂它的用户。同时，<a href="https://tokendance.space/" target="_blank" rel="noopener noreferrer">TokenDance</a> 为开发者提供统一、低成本的多模型调用入口，并通过“百亿 Token 补贴”“开发者计划”等福利降低早期产品的模型调用成本。观猹与 TokenDance 希望让每一个想法都能更轻松地从 Demo 走向真实世界。
+    </td>
+  </tr>
+  <tr>
+    <td width="190" align="center">
+      <a href="https://grooroute.com/sign-up?aff=TAHB" target="_blank" rel="noopener"><img src="https://grooroute.com/grooroute/icon-192.png" width="96" alt="GrooRoute"></a>
+    </td>
+    <td>
+      <strong>GrooRoute</strong> 一个 Key 接入 GPT、Claude、Gemini、Grok、DeepSeek 及图片生成等 <strong>29 个主流模型</strong>，同时兼容 <strong>OpenAI 和 Anthropic</strong> 两种格式，模型保真不掺水。🎁 通过<a href="https://grooroute.com/sign-up?aff=TAHB" target="_blank" rel="noopener noreferrer">专属链接注册</a>，账户自带新人体验金，开箱即用。
+    </td>
+  </tr>
+  <tr>
+    <td width="190" align="center">
+      <a href="https://mozhenzhen.com/go/infinite-canvas" target="_blank" rel="noopener"><img src="https://mozhenzhen.com/mzz-prototype/assets/brand-logo-full-dark.webp" width="163" alt="模真真"></a>
+    </td>
+    <td>
+      🐼 <strong>模真真｜AI 比价与验真</strong> 覆盖 2000+ 模型、35 万+ 渠道，可对比官方订阅、按量 API 和套餐价格。🛡️ 查 5000+ 中转站的用户口碑和 10 万份验真报告，识别套壳、降智。🧭 收录 1200+ 号商、2 万+ 商品，可比较成品号、代充和团队席位的价格、发货速度和售后质保。🎁 每天更新免费额度和优惠活动，另有公益站合集。查询免费，排名只看数据。👉 <a href="https://mozhenzhen.com/go/infinite-canvas">去模真真查询</a>
     </td>
   </tr>
 </table>

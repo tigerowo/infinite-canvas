@@ -8,6 +8,16 @@ import (
 	"gorm.io/gorm"
 )
 
+func DeletedGenerationLogKeys(userID string, row any) ([]string, error) {
+	db, err := DB()
+	if err != nil { return nil, err }
+	var deleted []struct{ ID, TaskID string }
+	if err := db.Model(row).Select("id", "task_id").Where("user_id = ? AND deleted_at <> ?", userID, "").Find(&deleted).Error; err != nil { return nil, err }
+	keys := make([]string, 0, len(deleted)*2)
+	for _, item := range deleted { keys = append(keys, item.ID, item.TaskID) }
+	return uniqueTrimmedValues(keys...), nil
+}
+
 func ListVideoGenerationLogs(userID string, limit int) ([]model.VideoGenerationLog, error) {
 	db, err := DB()
 	if err != nil {

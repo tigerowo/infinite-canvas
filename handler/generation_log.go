@@ -11,7 +11,19 @@ import (
 )
 
 func UserVideoGenerationLogs(w http.ResponseWriter, r *http.Request) {
-	logs, err := service.CurrentUserVideoGenerationLogs(r.Context())
+	getGenerationLogs(w, r, true)
+}
+
+func getGenerationLogs(w http.ResponseWriter, r *http.Request, video bool) {
+	var logs any
+	var err error
+	if r.URL.Query().Get("deleted") == "1" {
+		logs, err = service.DeletedGenerationLogKeys(r.Context(), video)
+	} else if video {
+		logs, err = service.CurrentUserVideoGenerationLogs(r.Context())
+	} else {
+		logs, err = service.CurrentUserImageGenerationLogs(r.Context())
+	}
 	if err != nil {
 		FailError(w, err)
 		return
@@ -20,6 +32,10 @@ func UserVideoGenerationLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func SaveUserVideoGenerationLogs(w http.ResponseWriter, r *http.Request) {
+	saveGenerationLogs(w, r, service.SaveCurrentUserVideoGenerationLogs)
+}
+
+func saveGenerationLogs(w http.ResponseWriter, r *http.Request, save func(context.Context, []json.RawMessage) ([]json.RawMessage, error)) {
 	var request struct {
 		Logs []json.RawMessage `json:"logs"`
 	}
@@ -27,7 +43,7 @@ func SaveUserVideoGenerationLogs(w http.ResponseWriter, r *http.Request) {
 		Fail(w, "历史记录不能为空")
 		return
 	}
-	logs, err := service.SaveCurrentUserVideoGenerationLogs(r.Context(), request.Logs)
+	logs, err := save(r.Context(), request.Logs)
 	if err != nil {
 		FailError(w, err)
 		return
@@ -52,28 +68,11 @@ func DeleteUserVideoGenerationLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func UserImageGenerationLogs(w http.ResponseWriter, r *http.Request) {
-	logs, err := service.CurrentUserImageGenerationLogs(r.Context())
-	if err != nil {
-		FailError(w, err)
-		return
-	}
-	OK(w, logs)
+	getGenerationLogs(w, r, false)
 }
 
 func SaveUserImageGenerationLogs(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		Logs []json.RawMessage `json:"logs"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		Fail(w, "历史记录不能为空")
-		return
-	}
-	logs, err := service.SaveCurrentUserImageGenerationLogs(r.Context(), request.Logs)
-	if err != nil {
-		FailError(w, err)
-		return
-	}
-	OK(w, logs)
+	saveGenerationLogs(w, r, service.SaveCurrentUserImageGenerationLogs)
 }
 
 func DeleteUserImageGenerationLog(w http.ResponseWriter, r *http.Request, id string) {

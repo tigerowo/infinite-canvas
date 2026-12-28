@@ -6,6 +6,7 @@ import { nanoid } from "nanoid";
 import { localForageStorage } from "@/lib/localforage-storage";
 import { pendingAssetKeys, useAssetStore } from "@/stores/use-asset-store";
 import { collectImageStorageKeys, deleteImagePreviews } from "@/services/image-storage";
+import { mediaLogCopy } from "@/services/api/generation-logs";
 import { deleteCanvasProjects, listCanvasProjects, saveCanvasProject, syncCanvasProjects, watchCanvasHistory } from "@/services/api/canvas-tasks";
 import { fetchUserConfig } from "@/services/api/user-config";
 import { useUserStore } from "@/stores/use-user-store";
@@ -134,6 +135,11 @@ function scheduleSave(pending: ProjectSave, delay: number) {
     }, delay);
 }
 
+function accountProject(project: CanvasProject) {
+    return { ...project, nodes: project.nodes.map(n => n.metadata?.videoTaskTranslation
+        ? { ...n, metadata: { ...n.metadata, videoTaskTranslation: mediaLogCopy(n.metadata.videoTaskTranslation) } } : n) };
+}
+
 async function flushProjectSave(id: string) {
     const pending = pendingProjectSaves.get(id);
     if (!pending || pending.timer || savingProjects.has(id) || !accountCanvasSyncEnabled || useUserStore.getState().token !== pending.token) return;
@@ -150,7 +156,7 @@ async function flushProjectSave(id: string) {
         const held = live ? candidates.filter(key => !live.has(key)) : [];
         if (editor && held.length) editor.sent = true;
         const session = !moving && editor?.sent ? editor.session : undefined;
-        const reply = await saveCanvasProject(token, project, moving ? undefined : {
+        const reply = await saveCanvasProject(token, accountProject(project), moving ? undefined : {
             session, held, removed: editor?.removed, keep: await localReferences([id], token, !!session || !!editor?.closed),
         });
         if (!editor || editor.closed || editor.token !== token || useUserStore.getState().token !== token) return;
@@ -220,7 +226,7 @@ async function reconcileCanvasProjects(
         remoteById.has(project.id),
     );
     const projects = missingProjects.length
-        ? await syncCanvasProjects(token, missingProjects)
+        ? await syncCanvasProjects(token, missingProjects.map(accountProject))
             .then((syncedProjects) =>
                 mergeCanvasProjects(
                     syncedProjects,
@@ -229,7 +235,7 @@ async function reconcileCanvasProjects(
             )
             .catch(error => {
                 if (token === useUserStore.getState().token && error instanceof Error &&
-                    (error.message === "引用的云端文件已删除或正在删除" || error.message === "云端文件删除处理中"))
+                    (error.message.startsWith("媒体未转存") || error.message === "引用的云端文件已删除或正在删除" || error.message === "云端文件删除处理中"))
                     missingProjects.forEach(p => queueProjectSave(p));
                 return mergeCanvasProjects(remoteProjects, localProjects);
             })
@@ -246,6 +252,16 @@ async function reconcileCanvasProjects(
         }
     });
 
+    const local = new Map(localProjects.map(p => [p.id, p]));
+    for (const project of projects) {
+        const saved = local.get(project.id);
+        if (!saved || saved === project) continue;
+        for (const { id, metadata: m } of project.nodes) {
+            if (m?.status !== "loading" || !m.videoTaskId || !m.videoTaskTranslation) continue;
+            const old = saved.nodes.find(n => n.id === id)?.metadata;
+            if (old?.videoTaskId === m.videoTaskId && old.videoTaskTranslation) m.videoTaskTranslation = old.videoTaskTranslation;
+        }
+    }
     return projects;
 }
 

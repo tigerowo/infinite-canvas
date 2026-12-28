@@ -36,6 +36,7 @@ func canvasProjectFromRaw(
 		return model.CanvasProject{}, errors.New("画布项目数据无效")
 	}
 
+	if err := prepareStoredMedia(&raw); err != nil { return model.CanvasProject{}, err }
 	return model.CanvasProject{
 		UserID:      strings.TrimSpace(userID),
 		ID:          metadata.ID,

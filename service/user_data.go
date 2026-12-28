@@ -215,6 +215,8 @@ func SaveCurrentUserModelConfig(ctx context.Context, raw json.RawMessage) (UserC
 	}
 	var incoming, saved map[string]json.RawMessage
 	if json.Unmarshal(raw, &incoming) == nil && incoming != nil {
+		elements := incoming["videoElementList"]
+		if err := prepareStoredMedia(&elements); err != nil { return UserConfigPayload{}, err }
 		var input userModelConfigInput
 		if json.Unmarshal(raw, &input) != nil {
 			return UserConfigPayload{}, errors.New("模型配置格式错误")
@@ -249,6 +251,7 @@ func CurrentUserImageHistory(ctx context.Context) (json.RawMessage, error) {
 }
 
 func SaveCurrentUserImageHistory(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+	if err := prepareStoredMedia(&raw); err != nil { return nil, err }
 	config, err := saveCurrentUserConfigField(ctx, func(config *model.UserConfig) {
 		config.ImageHistory = string(raw)
 	})
@@ -272,6 +275,7 @@ func CurrentUserAssetData(ctx context.Context) (json.RawMessage, error) {
 func SaveCurrentUserAssetData(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	user, ok := UserFromContext(ctx)
 	if !ok || user.ID == "" { return nil, errors.New("请先登录") }
+	if err := prepareStoredMedia(&raw); err != nil { return nil, err }
 	data, err := repository.SaveUserAssets(user.ID, raw, now())
 	if errors.Is(err, repository.ErrMissingMedia) || errors.Is(err, repository.ErrMediaDeleting) { return nil, safeMessageError{message: err.Error()} }
 	return data, err

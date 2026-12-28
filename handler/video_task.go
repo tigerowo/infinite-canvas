@@ -139,7 +139,7 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		UserID:          user.ID,
 		UserDisplayName: firstNonEmpty(user.DisplayName, user.Username),
 		Credits:         credits,
-		RequestBody:     summarizeAIRequest(body, contentType),
+		RequestBody:     summarizeAIRequest(body, contentType, true),
 	}
 	if credits > 0 {
 		if err := service.ConsumeUserCredits(user.ID, modelName, credits, upstreamPath); err != nil {
