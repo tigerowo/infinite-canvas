@@ -4,13 +4,14 @@ import { App, Button, Checkbox, Empty, Image, Input, Modal, Select, Space, Switc
 import { AlertCircle, ArrowDown, ArrowUp, Bot, CheckCircle2, Copy, Download, Edit3, FilePlus2, Globe2, Layers3, LoaderCircle, LockKeyhole, Play, Plus, Sparkles, Trash2, WandSparkles } from "lucide-react";
 import localforage from "localforage";
 import { nanoid } from "nanoid";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentProps, type Ref, type SetStateAction } from "react";
 
 import { ImageSettingsPanel } from "@/components/image-settings-panel";
 import { ModelPicker } from "@/components/model-picker";
 import { AssetPickerModal, type InsertAssetPayload } from "@/app/(user)/canvas/components/asset-picker-modal";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { formatBytes, formatDuration, getDataUrlByteSize, imageMime, readImageMeta } from "@/lib/image-utils";
+import { categoryStore, imageLogStore, readyGenerationHistory } from "@/lib/localforage-storage";
 import { createCanvasImageTask, requestEdit, requestGeneration, requestImageQuestion, type CanvasImageTask } from "@/services/api/image";
 import { saveImageGenerationLogs } from "@/services/api/generation-logs";
 import { deleteUserWorkflow, draftUserWorkflow, fetchUserConfig, fetchUserWorkflows, saveUserWorkflow, type CreativeWorkflowRecord } from "@/services/api/user-config";
@@ -75,6 +76,7 @@ type SeriesPromptDraft = {
     prompt: string;
     status: "draft" | "running" | "success" | "failed";
     error?: string;
+    taskId?: string;
     resultIds?: string[];
 };
 
@@ -121,25 +123,22 @@ export type WorkflowExternalTaskFailure = {
     endedAt: number;
 };
 
-type WorkflowTask = {
+type WorkflowTask = Omit<WorkflowExternalTaskStart, "taskId"> & {
     id: string;
     status: "running" | "success" | "failed";
-    workflowId: string;
-    workflowName: string;
-    prompt: string;
-    inputs: Record<string, string>;
-    references: ReferenceImage[];
-    model: string;
-    apiMode: AiConfig["apiMode"];
-    config: WorkflowGenerationConfig;
-    count: number;
-    startedAt: number;
     endedAt?: number;
     durationMs?: number;
     images: WorkflowRunResult[];
     error?: string;
     seriesTitle?: string;
     seriesIndex?: number;
+};
+
+type WorkflowRun = WorkflowExternalTaskStart & Pick<WorkflowTask, "seriesTitle" | "seriesIndex"> & {
+    workflow: CreativeWorkflow;
+    runConfig: AiConfig;
+    performanceStartedAt: number;
+    seriesDraftId?: string;
 };
 
 type ImageHistoryLog = {
@@ -179,14 +178,11 @@ type ImageHistoryLog = {
     lastPolledAt?: number;
 };
 
+export type SeriesResult = Pick<ImageHistoryLog, "id" | "prompt" | "status" | "errors" | "durationMs" | "lastPolledAt"> & { workflowId?: string; images: { id: string }[] };
 type GenerationCategory = { id: string; name: string; createdAt: number };
 
-const WORKFLOW_STORE_KEY = "infinite-canvas:creative-workflows";
-const SERIES_DRAFT_STORE_PREFIX = "infinite-canvas:series-drafts:";
 const CATEGORY_STORE_KEY = "infinite-canvas:image_generation_categories";
 const workflowStore = localforage.createInstance({ name: "infinite-canvas", storeName: "creative_workflows" });
-const imageLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
-const categoryStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_categories" });
 
 const variableTypeOptions: Array<{ value: WorkflowVariableType; label: string }> = [
     { value: "text", label: "短文本" },
@@ -201,21 +197,32 @@ const workflowModeOptions: Array<{ value: WorkflowMode; label: string }> = [
     { value: "multi_image_series", label: "多图生成" },
 ];
 
-export function CreativeWorkflowWorkspace({
+export function CreativeWorkflowWorkspace(props: Omit<ComponentProps<typeof WorkflowSession>, "owner">) {
+    const owner = useUserStore((s) => !s.isReady ? null : s.token ? s.user?.id : "guest");
+    return owner ? <WorkflowSession key={owner} {...props} owner={owner} /> : null;
+}
+
+function WorkflowSession({
+    owner,
     embedded = false,
     hideTaskList = false,
+    seriesResultRef,
     onGenerationLogSaved,
     onWorkflowTaskStarted,
     onWorkflowTaskSuccess,
     onWorkflowTaskFailure,
 }: {
+    owner: string;
     embedded?: boolean;
     hideTaskList?: boolean;
+    seriesResultRef?: Ref<(log: SeriesResult) => void>;
     onGenerationLogSaved?: () => void;
     onWorkflowTaskStarted?: (task: WorkflowExternalTaskStart) => void;
     onWorkflowTaskSuccess?: (task: WorkflowExternalTaskSuccess) => void;
     onWorkflowTaskFailure?: (task: WorkflowExternalTaskFailure) => void;
-} = {}) {
+}) {
+    const WORKFLOW_STORE_KEY = `infinite-canvas:creative-workflows:${owner}`;
+    const draftPrefix = `infinite-canvas:series-drafts:${owner}:`;
     const { message, modal } = App.useApp();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const effectiveConfig = useEffectiveConfig();
@@ -232,7 +239,12 @@ export function CreativeWorkflowWorkspace({
     const [workflowAssetPickerOpen, setWorkflowAssetPickerOpen] = useState(false);
     const [runResults, setRunResults] = useState<WorkflowRunResult[]>([]);
     const [workflowTasks, setWorkflowTasks] = useState<WorkflowTask[]>([]);
-    const [seriesDrafts, setSeriesDrafts] = useState<SeriesPromptDraft[]>([]);
+    const [draftsByWorkflow, setDraftsByWorkflow] = useState<Record<string, SeriesPromptDraft[]>>({});
+    const seriesDrafts = draftsByWorkflow[runningWorkflow?.id ?? ""] ?? [];
+    const setSeriesDrafts = (next: SetStateAction<SeriesPromptDraft[]>, id = runningWorkflow?.id) => {
+        if (!id) return;
+        setDraftsByWorkflow((prev) => ({ ...prev, [id]: typeof next === "function" ? next(prev[id] ?? []) : next }));
+    };
     const [seriesDraftLoading, setSeriesDraftLoading] = useState(false);
     const [seriesBatchAppend, setSeriesBatchAppend] = useState("");
     const [now, setNow] = useState(Date.now());
@@ -250,8 +262,16 @@ export function CreativeWorkflowWorkspace({
     const agentReferenceInputRef = useRef<HTMLInputElement>(null);
     const [agentAssetPickerOpen, setAgentAssetPickerOpen] = useState(false);
     const workflowSyncEnabledRef = useRef(false);
-    const seriesDraftsLoadedRef = useRef(false);
+    const savedDrafts = useRef(draftsByWorkflow);
+    const runningSeriesDraftIdsRef = useRef(new Set<string>());
 
+    useImperativeHandle(seriesResultRef, () => (log: SeriesResult) => {
+        const id = log.workflowId;
+        if (!id || (!draftsByWorkflow[id]?.some((d) => d.taskId === log.id) && !workflowTasks.some((t) => t.id === log.id && t.status === "running"))) return;
+        const patch = seriesOutcome(log);
+        updateSeriesDraft(log.id, patch, log.prompt, id);
+        setWorkflowTasks((prev) => prev.map((t) => t.id === log.id ? { ...t, status: patch.status, error: patch.error, durationMs: log.durationMs, endedAt: log.lastPolledAt } : t));
+    }, [workflowTasks, draftsByWorkflow]);
     const filteredWorkflows = useMemo(() => {
         const text = query.trim().toLowerCase();
         return workflows.filter((workflow) => {
@@ -287,9 +307,11 @@ export function CreativeWorkflowWorkspace({
     }, [runningTaskCount]);
 
     useEffect(() => {
-        if (!runningWorkflow || runningWorkflow.mode !== "multi_image_series" || !seriesDraftsLoadedRef.current) return;
-        void workflowStore.setItem(seriesDraftStorageKey(runningWorkflow.id), seriesDrafts);
-    }, [runningWorkflow?.id, runningWorkflow?.mode, seriesDrafts]);
+        for (const [id, drafts] of Object.entries(draftsByWorkflow)) {
+            if (savedDrafts.current[id] !== drafts) void workflowStore.setItem(draftPrefix + id, drafts);
+        }
+        savedDrafts.current = draftsByWorkflow;
+    }, [draftsByWorkflow, draftPrefix]);
 
     const refreshWorkflows = async () => {
         if (token) {
@@ -330,26 +352,21 @@ export function CreativeWorkflowWorkspace({
     };
 
     const openRunner = (workflow: CreativeWorkflow) => {
-        seriesDraftsLoadedRef.current = false;
         setRunningWorkflow(workflow);
         setInputValues(createDefaultInputValues(workflow));
         setWorkflowReferences([]);
-        setSeriesDrafts([]);
-        if (workflow.mode === "multi_image_series") {
-            void workflowStore.getItem<SeriesPromptDraft[]>(seriesDraftStorageKey(workflow.id)).then((drafts) => {
-                setSeriesDrafts((drafts || []).map(normalizeSeriesDraft));
-                seriesDraftsLoadedRef.current = true;
+        if (workflow.mode === "multi_image_series" && !draftsByWorkflow[workflow.id]) {
+            const id = workflow.id;
+            void workflowStore.getItem<SeriesPromptDraft[]>(draftPrefix + id).then(async (rows) => {
+                const drafts = await Promise.all((rows || []).map((draft) => restoreSeriesDraft(draft, owner)));
+                setDraftsByWorkflow((prev) => prev[id] ? prev : { ...prev, [id]: drafts });
             });
-        } else {
-            seriesDraftsLoadedRef.current = true;
         }
     };
 
     const closeRunner = () => {
         setRunningWorkflow(null);
-        setSeriesDrafts([]);
         setSeriesBatchAppend("");
-        seriesDraftsLoadedRef.current = false;
     };
 
     const addWorkflowReferences = async (files?: FileList | null) => {
@@ -607,11 +624,7 @@ export function CreativeWorkflowWorkspace({
             const drafts = parseSeriesPromptDrafts(answer, count, renderedPrompt);
             setSeriesDrafts(drafts);
             message.success("多图提示词已生成，请审核后生成图片");
-            if (runningWorkflow.seriesConfig.reviewRequired === false) {
-                window.setTimeout(() => {
-                    drafts.forEach((draft, index) => void runSeriesDraft(draft, index));
-                }, 0);
-            }
+            if (runningWorkflow.seriesConfig.reviewRequired === false) void runAllSeriesDrafts(drafts);
         } catch (error) {
             message.error(error instanceof Error ? error.message : "多图提示词生成失败");
         } finally {
@@ -619,8 +632,13 @@ export function CreativeWorkflowWorkspace({
         }
     };
 
-    const updateSeriesDraft = (id: string, patch: Partial<SeriesPromptDraft>) => {
-        setSeriesDrafts((value) => value.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+    const updateSeriesDraft = (id: string, patch: Partial<SeriesPromptDraft>, submitted?: string, workflowId = runningWorkflow?.id) => {
+        setSeriesDrafts((value) => value.map((item) => {
+            if ((submitted === undefined ? item.id : item.taskId) !== id) return item;
+            return submitted !== undefined && item.prompt.trim() !== submitted
+                ? { ...item, status: "draft", taskId: undefined, resultIds: undefined, error: undefined }
+                : { ...item, ...patch };
+        }), workflowId);
     };
 
     const moveSeriesDraft = (id: string, direction: -1 | 1) => {
@@ -635,6 +653,7 @@ export function CreativeWorkflowWorkspace({
     };
 
     const deleteSeriesDraft = (id: string) => {
+        runningSeriesDraftIdsRef.current.delete(id);
         setSeriesDrafts((value) => value.filter((item) => item.id !== id));
     };
 
@@ -648,27 +667,44 @@ export function CreativeWorkflowWorkspace({
         setSeriesBatchAppend("");
     };
 
-    const runSeriesDraft = (draft: SeriesPromptDraft, index: number) => {
-        if (!runningWorkflow || draft.status === "running" || !draft.prompt.trim()) return Promise.resolve();
-        updateSeriesDraft(draft.id, { status: "running", error: undefined });
-        return startWorkflowImageTask(runningWorkflow, draft.prompt.trim(), { ...inputValues }, [...workflowReferences], 1, draft.id, draft.title || `第 ${index + 1} 张`, index + 1);
-    };
-
-    const runAllSeriesDrafts = async () => {
-        if (!runningWorkflow) return;
-        const drafts = activeSeriesDrafts.filter((item) => item.prompt.trim() && item.status !== "running");
-        if (!drafts.length) {
-            message.warning("没有可生成的提示词");
+    const runSeriesDraft = async (draft: SeriesPromptDraft, index: number, queued = false) => {
+        const running = runningSeriesDraftIdsRef.current;
+        if (!runningWorkflow || draft.status === "running" || !draft.prompt.trim() || token !== useUserStore.getState().token || running.has(draft.id) !== queued) {
+            if (queued) running.delete(draft.id);
             return;
         }
-        const concurrency = Math.max(1, Math.min(6, Number(runningWorkflow.seriesConfig.concurrency) || 3));
-        for (let index = 0; index < drafts.length; index += concurrency) {
-            const batch = drafts.slice(index, index + concurrency);
-            await Promise.all(batch.map((draft) => runSeriesDraft(draft, Math.max(0, seriesDrafts.findIndex((item) => item.id === draft.id)))));
+        running.add(draft.id);
+        try {
+            await startWorkflowImageTask(runningWorkflow, draft.prompt.trim(), { ...inputValues }, [...workflowReferences], 1, draft.id, draft.title || `第 ${index + 1} 张`, index + 1);
+        } finally {
+            running.delete(draft.id);
+        }
+    };
+
+    const runAllSeriesDrafts = async (generated?: SeriesPromptDraft[]) => {
+        if (!runningWorkflow || token !== useUserStore.getState().token) return;
+        const drafts = (generated ?? activeSeriesDrafts).filter((item) => item.prompt.trim() && item.status !== "running" && !runningSeriesDraftIdsRef.current.has(item.id));
+        if (!drafts.length) {
+            if (!activeSeriesDrafts.some((item) => runningSeriesDraftIdsRef.current.has(item.id))) message.warning("没有可生成的提示词");
+            return;
+        }
+        drafts.forEach((draft) => runningSeriesDraftIdsRef.current.add(draft.id));
+        let nextIndex = 0;
+        try {
+            const concurrency = Math.max(1, Math.min(6, Number(runningWorkflow.seriesConfig.concurrency) || 3));
+            while (nextIndex < drafts.length) {
+                if (token !== useUserStore.getState().token) break;
+                const batch = drafts.slice(nextIndex, nextIndex + concurrency);
+                nextIndex += concurrency;
+                await Promise.all(batch.map((draft) => runSeriesDraft(draft, Math.max(0, (generated ?? seriesDrafts).findIndex((item) => item.id === draft.id)), true)));
+            }
+        } finally {
+            drafts.slice(nextIndex).forEach((draft) => runningSeriesDraftIdsRef.current.delete(draft.id));
         }
     };
 
     const startWorkflowImageTask = (workflow: CreativeWorkflow, promptSnapshot: string, inputSnapshot: Record<string, string>, referencesSnapshot: ReferenceImage[], countOverride?: number, seriesDraftId?: string, seriesTitle?: string, seriesIndex?: number) => {
+        if (token !== useUserStore.getState().token) return;
         const runtime = resolveWorkflowRuntime(workflow, effectiveConfig);
         const model = runtime.model;
         const runConfig = buildRunConfig(effectiveConfig, workflow.config, runtime);
@@ -682,84 +718,46 @@ export function CreativeWorkflowWorkspace({
         const performanceStartedAt = performance.now();
         const count = Math.max(1, Math.min(10, countOverride || Number(runConfig.count) || 1));
         const taskId = nanoid();
+        if (seriesDraftId) updateSeriesDraft(seriesDraftId, { status: "running", taskId, error: undefined });
         const taskConfig = { ...workflow.config, imageOutputFormat: runConfig.imageOutputFormat || "", model, imageModel: model, imageChannelId: runtime.channelId, apiMode: runtime.apiMode, count: String(count) };
-        onWorkflowTaskStarted?.({
-            taskId,
-            workflowId: workflow.id,
-            workflowName: workflow.name,
-            prompt: promptSnapshot,
-            inputs: inputSnapshot,
-            references: referencesSnapshot,
-            model,
-            apiMode: runtime.apiMode,
-            config: taskConfig,
-            count,
-            startedAt,
-        });
+        const details = {
+            workflowId: workflow.id, workflowName: workflow.name, prompt: promptSnapshot,
+            inputs: inputSnapshot, references: referencesSnapshot, model, apiMode: runtime.apiMode,
+            config: taskConfig, count, startedAt,
+        };
+        onWorkflowTaskStarted?.({ taskId, ...details });
         setWorkflowTasks((value) => [
-            {
-                id: taskId,
-                status: "running",
-                workflowId: workflow.id,
-                workflowName: workflow.name,
-                prompt: promptSnapshot,
-                inputs: inputSnapshot,
-                references: referencesSnapshot,
-                model,
-                apiMode: runtime.apiMode,
-                config: taskConfig,
-                count,
-                startedAt,
-                images: [],
-                seriesTitle,
-                seriesIndex,
-            },
+            { id: taskId, status: "running", ...details, images: [], seriesTitle, seriesIndex },
             ...value,
         ]);
         message.success(seriesTitle ? `${seriesTitle} 已开始生成` : "工作流任务已开始");
-        if (runConfig.channelMode === "remote" || (runConfig.channelMode === "local" && token)) {
-            return createWorkflowImageTasks({ taskId, workflow, prompt: promptSnapshot, inputSnapshot, references: referencesSnapshot, runConfig, taskConfig, model, count, startedAt, seriesDraftId, seriesTitle, seriesIndex });
-        }
-        return executeWorkflowTask({ taskId, workflow, prompt: promptSnapshot, inputSnapshot, references: referencesSnapshot, runConfig, taskConfig, model, count, startedAt, performanceStartedAt, seriesDraftId, seriesTitle, seriesIndex });
+        const run = { ...details, taskId, workflow, runConfig, performanceStartedAt, seriesDraftId, seriesTitle, seriesIndex };
+        return runConfig.channelMode === "remote" || (runConfig.channelMode === "local" && token)
+            ? createWorkflowImageTasks(run)
+            : executeWorkflowTask(run);
     };
 
     const saveWorkflowTaskLog = async (log: ImageHistoryLog) => {
-        await imageLogStore.setItem(log.id, serializeHistoryLog(log));
-        if (token) await saveImageGenerationLogs(token, [serializeHistoryLog(log)]).catch(() => undefined);
+        if (!log.localOwner) return;
+        await readyGenerationHistory();
+        const liveIds = log.categoryIds.length ? new Set(((await categoryStore.getItem<GenerationCategory[]>(`${CATEGORY_STORE_KEY}:${log.localOwner}`)) || []).map((item) => item.id)) : null;
+        const serialized = serializeHistoryLog(liveIds ? { ...log, categoryIds: log.categoryIds.filter((id) => liveIds.has(id)) } : log);
+        await imageLogStore.setItem(log.id, serialized);
+        if (token) await saveImageGenerationLogs(token, [serialized]).catch(() => undefined);
     };
 
     const createWorkflowImageTasks = async ({
-        taskId,
-        workflow,
-        prompt,
-        inputSnapshot,
-        references,
-        runConfig,
-        taskConfig,
-        model,
-        count,
-        startedAt,
-        seriesDraftId,
-        seriesTitle,
-        seriesIndex,
-    }: {
-        taskId: string;
-        workflow: CreativeWorkflow;
-        prompt: string;
-        inputSnapshot: Record<string, string>;
-        references: ReferenceImage[];
-        runConfig: AiConfig;
-        taskConfig: WorkflowGenerationConfig;
-        model: string;
-        count: number;
-        startedAt: number;
-        seriesDraftId?: string;
-        seriesTitle?: string;
-        seriesIndex?: number;
-    }) => {
-        const category = await ensureWorkflowCategory(workflow.name);
+        taskId, workflow, prompt, inputs: inputSnapshot, references, runConfig, config: taskConfig,
+        model, count, startedAt, seriesDraftId, seriesTitle, seriesIndex,
+    }: WorkflowRun) => {
+        if (token !== useUserStore.getState().token) return;
+        if (token && !useUserStore.getState().user?.id) await useUserStore.getState().hydrateUser();
+        const owner = token ? useUserStore.getState().user?.id : "guest";
+        if (token !== useUserStore.getState().token || !owner) return;
+        const { category } = await ensureImageCategory(workflow.name, owner);
+        if (token !== useUserStore.getState().token) return;
         const taskLogs = Array.from({ length: count }, (_, index) => {
-            const id = nanoid();
+            const id = seriesDraftId && index === 0 ? taskId : nanoid();
             const clientTaskId = `client_workflow_image_task_${taskId}_${index}`;
             return buildImageHistoryLog({
                 id,
@@ -778,23 +776,27 @@ export function CreativeWorkflowWorkspace({
                 task: { id: clientTaskId, status: "queued", progress: 0, source: "workflow", source_id: id, createdAt: startedAt.toString(), created_at: startedAt.toString() },
             });
         });
+        const abort = new AbortController();
+        const stop = useUserStore.subscribe((s) => { if (s.token !== token) abort.abort(); });
         const settled = await Promise.allSettled(
             taskLogs.map(async (log, index) => {
                 try {
-                    const task = await createCanvasImageTask({ ...runConfig, seedIndex: index, seedCount: count, count: "1" }, prompt, references, { source: "workflow", sourceId: log.id, clientTaskId: log.task?.id || `${taskId}:${index}` });
+                    const task = await createCanvasImageTask({ ...runConfig, seedIndex: index, seedCount: count, count: "1" }, prompt, references, { source: "workflow", sourceId: log.id, clientTaskId: log.task?.id || `${taskId}:${index}`, signal: abort.signal });
                     await saveWorkflowTaskLog({ ...log, task, lastPolledAt: Date.now() });
                 } catch (error) {
+                    if (abort.signal.aborted) throw error;
                     const messageText = error instanceof Error ? error.message : "工作流图片任务创建失败";
                     await saveWorkflowTaskLog({ ...log, status: "失败", durationMs: Date.now() - startedAt, failCount: 1, errors: [messageText], lastPolledAt: Date.now() });
                     throw error;
                 }
             }),
-        );
+        ).finally(stop);
+        if (token !== useUserStore.getState().token) return;
         onGenerationLogSaved?.();
         const createdCount = settled.filter((item) => item.status === "fulfilled").length;
         if (!createdCount) {
             const messageText = "工作流图片任务创建失败";
-            if (seriesDraftId) updateSeriesDraft(seriesDraftId, { status: "failed", error: messageText });
+            if (seriesDraftId) updateSeriesDraft(taskId, { status: "failed", error: messageText }, prompt);
             setWorkflowTasks((value) => value.map((task) => (task.id === taskId ? { ...task, status: "failed", endedAt: Date.now(), durationMs: Date.now() - startedAt, error: messageText } : task)));
             onWorkflowTaskFailure?.({ taskId, error: messageText, durationMs: Date.now() - startedAt, endedAt: Date.now() });
             message.error(messageText);
@@ -804,37 +806,12 @@ export function CreativeWorkflowWorkspace({
     };
 
     const executeWorkflowTask = async ({
-        taskId,
-        workflow,
-        prompt,
-        inputSnapshot,
-        references,
-        runConfig,
-        taskConfig,
-        model,
-        count,
-        startedAt,
-        performanceStartedAt,
-        seriesDraftId,
-        seriesTitle,
-        seriesIndex,
-    }: {
-        taskId: string;
-        workflow: CreativeWorkflow;
-        prompt: string;
-        inputSnapshot: Record<string, string>;
-        references: ReferenceImage[];
-        runConfig: AiConfig;
-        taskConfig: WorkflowGenerationConfig;
-        model: string;
-        count: number;
-        startedAt: number;
-        performanceStartedAt: number;
-        seriesDraftId?: string;
-        seriesTitle?: string;
-        seriesIndex?: number;
-    }) => {
+        taskId, workflow, prompt, inputs: inputSnapshot, references, runConfig, config: taskConfig,
+        model, count, startedAt, performanceStartedAt, seriesDraftId, seriesTitle, seriesIndex,
+    }: WorkflowRun) => {
         try {
+            const { category } = await ensureImageCategory(workflow.name, "guest");
+            if (token !== useUserStore.getState().token) return;
             const images = await Promise.all(Array.from({ length: count }, () => (references.length ? requestEdit({ ...runConfig, count: "1" }, prompt, references) : requestGeneration({ ...runConfig, count: "1" }, prompt))));
             const flattened = images.flat();
             if (!flattened.length) throw new Error("接口没有返回图片");
@@ -855,8 +832,8 @@ export function CreativeWorkflowWorkspace({
                     };
                 }),
             );
-            const category = await ensureWorkflowCategory(workflow.name);
             const log = buildImageHistoryLog({
+                id: seriesDraftId ? taskId : undefined,
                 workflow,
                 prompt,
                 config: taskConfig,
@@ -869,7 +846,8 @@ export function CreativeWorkflowWorkspace({
                 seriesTitle,
                 seriesIndex,
             });
-            await imageLogStore.setItem(log.id, serializeHistoryLog(log));
+            await saveWorkflowTaskLog({ ...log, localOwner: "guest" });
+            if (token !== useUserStore.getState().token) return;
             onGenerationLogSaved?.();
             const finishedAt = Date.now();
             setWorkflows((value) => {
@@ -894,44 +872,25 @@ export function CreativeWorkflowWorkspace({
                 createdAt: finishedAt,
             }));
             if (seriesDraftId) {
-                updateSeriesDraft(seriesDraftId, { status: "success", resultIds: nextResults.map((image) => image.id) });
+                updateSeriesDraft(taskId, { status: "success", resultIds: nextResults.map((image) => image.id) }, prompt);
             }
-            setWorkflowTasks((value) =>
-                value.map((task) =>
-                    task.id === taskId
-                        ? {
-                              ...task,
-                              status: "success",
-                              endedAt: finishedAt,
-                              durationMs,
-                              images: nextResults,
-                          }
-                        : task,
-                ),
-            );
+            const outcome = { images: nextResults, durationMs, endedAt: finishedAt };
+            setWorkflowTasks((value) => value.map((task) => task.id === taskId
+                ? { ...task, status: "success", ...outcome } : task));
             setRunResults((value) => [...nextResults, ...value]);
-            onWorkflowTaskSuccess?.({ taskId, images: nextResults, durationMs, endedAt: finishedAt });
+            onWorkflowTaskSuccess?.({ taskId, ...outcome });
             message.success("工作流运行完成，结果已写入生图历史");
         } catch (error) {
+            if (token !== useUserStore.getState().token) return;
             const finishedAt = Date.now();
             const messageText = error instanceof Error ? error.message : "工作流运行失败";
             if (seriesDraftId) {
-                updateSeriesDraft(seriesDraftId, { status: "failed", error: messageText });
+                updateSeriesDraft(taskId, { status: "failed", error: messageText }, prompt);
             }
-            setWorkflowTasks((value) =>
-                value.map((task) =>
-                    task.id === taskId
-                        ? {
-                              ...task,
-                              status: "failed",
-                              endedAt: finishedAt,
-                              durationMs: finishedAt - startedAt,
-                              error: messageText,
-                          }
-                        : task,
-                ),
-            );
-            onWorkflowTaskFailure?.({ taskId, error: messageText, durationMs: finishedAt - startedAt, endedAt: finishedAt });
+            const outcome = { error: messageText, durationMs: finishedAt - startedAt, endedAt: finishedAt };
+            setWorkflowTasks((value) => value.map((task) => task.id === taskId
+                ? { ...task, status: "failed", ...outcome } : task));
+            onWorkflowTaskFailure?.({ taskId, ...outcome });
             message.error(messageText);
         }
     };
@@ -1947,19 +1906,19 @@ function extractJSONText(content: string) {
     return "";
 }
 
-function seriesDraftStorageKey(workflowId: string) {
-    return `${SERIES_DRAFT_STORE_PREFIX}${workflowId}`;
+async function restoreSeriesDraft(draft: SeriesPromptDraft, owner: string): Promise<SeriesPromptDraft> {
+    if (draft.status !== "running" || !draft.taskId) return draft;
+    await readyGenerationHistory();
+    const log = await imageLogStore.getItem<ImageHistoryLog>(draft.taskId);
+    if (!log || log.localOwner !== owner || draft.prompt.trim() !== log.prompt) return { ...draft, taskId: undefined, resultIds: undefined, status: "draft" };
+    if (log.status === "生成中") return draft;
+    return { ...draft, ...seriesOutcome(log) };
 }
 
-function normalizeSeriesDraft(draft: SeriesPromptDraft): SeriesPromptDraft {
-    return {
-        id: draft.id || nanoid(),
-        title: draft.title || "未命名",
-        prompt: draft.prompt || "",
-        status: draft.status === "running" ? "draft" : draft.status || "draft",
-        error: draft.error,
-        resultIds: Array.isArray(draft.resultIds) ? draft.resultIds : [],
-    };
+function seriesOutcome(log: SeriesResult) {
+    const status = log.status === "成功" ? "success" : "failed";
+    const error = status === "failed" ? log.errors[0] || "图片生成失败" : undefined;
+    return { taskId: undefined, status, error, resultIds: log.images.map((image) => image.id) } as const;
 }
 
 function inferVariableOptions(variable: WorkflowVariable) {
@@ -2072,6 +2031,7 @@ function buildImageHistoryLog({
 }): ImageHistoryLog {
     return {
         id: id || nanoid(),
+        localOwner: useUserStore.getState().token ? (useUserStore.getState().user?.id || "") : "guest",
         createdAt: Date.now(),
         title: seriesTitle ? `${workflow.name} · ${seriesTitle}` : workflow.name,
         prompt,
@@ -2098,21 +2058,34 @@ function buildImageHistoryLog({
     };
 }
 
-async function ensureWorkflowCategory(name: string) {
+let categoryWriteChain = Promise.resolve();
+export function updateImageCategories<T extends { categories: GenerationCategory[] }>(owner: string, update: (items: GenerationCategory[]) => T) {
+    const task = categoryWriteChain.then(async () => {
+        await readyGenerationHistory();
+        const key = `${CATEGORY_STORE_KEY}:${owner}`;
+        const categories = (await categoryStore.getItem<GenerationCategory[]>(key)) || [];
+        const next = update(categories);
+        if (next.categories !== categories) await categoryStore.setItem(key, next.categories);
+        return next;
+    });
+    categoryWriteChain = task.then(() => undefined, () => undefined);
+    return task;
+}
+
+export function ensureImageCategory(name: string, owner: string) {
     const trimmed = name.trim();
-    if (!trimmed) return null;
-    const categories = (await categoryStore.getItem<GenerationCategory[]>(CATEGORY_STORE_KEY)) || [];
-    const existing = categories.find((item) => item.name === trimmed);
-    if (existing) return existing;
-    const nextCategory = { id: nanoid(), name: trimmed, createdAt: Date.now() };
-    await categoryStore.setItem(CATEGORY_STORE_KEY, [...categories, nextCategory]);
-    return nextCategory;
+    return updateImageCategories(owner, (categories) => {
+        const existing = categories.find((item) => item.name === trimmed);
+        if (existing || !trimmed) return { categories, category: existing };
+        const category = { id: nanoid(), name: trimmed, createdAt: Date.now() };
+        return { categories: [...categories, category], category };
+    });
 }
 
 function serializeHistoryLog(log: ImageHistoryLog): ImageHistoryLog {
     return {
-        ...log, localOwner: useUserStore.getState().user?.id ?? "",
-        images: log.images.map((image) => ({ ...image, dataUrl: image.dataUrl?.startsWith("http") ? image.dataUrl : "" })),
+        ...log, localOwner: log.localOwner || (useUserStore.getState().token ? (useUserStore.getState().user?.id || "") : "guest"),
+        images: log.images.map((image) => ({ ...image, dataUrl: image.storageKey ? "" : image.dataUrl })),
         thumbnails: log.images.map((image) => (image.dataUrl?.startsWith("http") ? image.dataUrl : "")),
     };
 }

@@ -1090,13 +1090,6 @@ async function imageTranslationInput(config: AiConfig, prompt: string, reference
     };
 }
 
-async function syncGeneratedImages(images: GeneratedImage[]) {
-    return Promise.all(images.map(async (image) => {
-        const stored = await autoSyncImage(image.dataUrl, image.id, image.storageKey, image.mimeType);
-        return stored ? { id: image.id, dataUrl: stored.url, seed: image.seed, storageKey: stored.storageKey, width: stored.width, height: stored.height, bytes: stored.bytes, mimeType: stored.mimeType } : image;
-    }));
-}
-
 async function syncCanvasImageTask(task: CanvasImageTask, resultId = task.started_at): Promise<CanvasImageTask> {
     if (!["completed", "complete", "done", "succeeded", "success"].includes((task.status || "").toLowerCase())) return task;
     const urls = [...new Set([...(task.image_urls || []), task.image_url || task.url || ""].map((url) => url.trim()).filter(Boolean))];
@@ -1108,21 +1101,19 @@ async function syncCanvasImageTask(task: CanvasImageTask, resultId = task.starte
 }
 
 export async function requestGeneration(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string) {
-    try {
-        const images = await requestImages(config, prompt, []);
-        refreshRemoteUser(config);
-        return syncGeneratedImages(images);
-    } catch (error) {
-        if (error instanceof ImageRequestError) throw error;
-        throw new Error(error instanceof Error ? error.message : "请求失败");
-    }
+    return requestEdit(config, prompt, []);
 }
 
 export async function requestEdit(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, references: ReferenceImage[]) {
     try {
+        const token = useUserStore.getState().token;
         const images = await requestImages(config, prompt, references);
+        if (token !== useUserStore.getState().token) return images;
         refreshRemoteUser(config);
-        return syncGeneratedImages(images);
+        return Promise.all(images.map(async (image) => {
+            const stored = await autoSyncImage(image.dataUrl, image.id, image.storageKey, image.mimeType);
+            return stored ? { id: image.id, dataUrl: stored.url, seed: image.seed, storageKey: stored.storageKey, width: stored.width, height: stored.height, bytes: stored.bytes, mimeType: stored.mimeType } : image;
+        }));
     } catch (error) {
         if (error instanceof ImageRequestError) throw error;
         throw new Error(error instanceof Error ? error.message : "请求失败");
@@ -1130,10 +1121,13 @@ export async function requestEdit(config: AiConfig & { seedIndex?: number; seedC
 }
 
 export async function createCanvasImageTask(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, references: ReferenceImage[], options: CanvasImageTaskOptions = {}): Promise<CanvasImageTask> {
+    const token = useUserStore.getState().token;
 	const translation = await findParameterTranslation(config);
+    if (token !== useUserStore.getState().token) throw new DOMException("登录状态已变化", "AbortError");
     if (!usesAccountProxy(config)) {
         const images = await requestImages({ ...config, count: "1" }, prompt, references, options.signal);
         options.signal?.throwIfAborted();
+        if (token !== useUserStore.getState().token) throw new DOMException("登录状态已变化", "AbortError");
         const [image] = images;
         if (!image) throw new Error("接口没有返回图片");
         return syncCanvasImageTask({
@@ -1154,6 +1148,7 @@ export async function createCanvasImageTask(config: AiConfig & { seedIndex?: num
     const params = createImageRequestParams({ ...config, count: "1" });
     const request: RequestInit = translation ? {method:"POST",headers:translationHeaders(config,translation),body:JSON.stringify({endpoint:references.length ? "/images/edits" : "/images/generations",nodeId:options.nodeId || "",source:options.source || "canvas",sourceId:options.sourceId || "",clientTaskId:options.clientTaskId || "",prompt,request:translationBody(config,await imageTranslationInput(config,prompt,references,params))})} : await createCanvasImageTaskRequest({ ...config, count: "1" }, prompt, references, params, options);
     options.signal?.throwIfAborted();
+    if (token !== useUserStore.getState().token) throw new DOMException("登录状态已变化", "AbortError");
     options.onServerTask?.();
     const response = await fetch("/api/v1/canvas/image-tasks", request);
     if (!response.ok) {
@@ -1162,6 +1157,7 @@ export async function createCanvasImageTask(config: AiConfig & { seedIndex?: num
     }
     const payload = (await response.json()) as { code?: number; msg?: string; data?: CanvasImageTask };
     if (payload.code !== 0 || !payload.data) throw new ImageRequestError(payload.msg || "图片任务创建失败", payload);
+    if (token !== useUserStore.getState().token) return payload.data;
     refreshRemoteUser(config);
     return syncCanvasImageTask(payload.data);
 }
@@ -1179,6 +1175,7 @@ export async function pollCanvasImageTaskStatus(taskId: string, signal?: AbortSi
     }
     const payload = (await response.json()) as { code?: number; msg?: string; data?: CanvasImageTask };
     if (payload.code !== 0 || !payload.data) throw new ImageRequestError(payload.msg || "读取图片任务失败", payload);
+    if (token !== useUserStore.getState().token) throw new DOMException("登录状态已变化", "AbortError");
     return syncCanvasImageTask(payload.data);
 }
 
@@ -1723,6 +1720,7 @@ export async function listCanvasImageTasks(config: AiConfig, sources: Array<"ima
 }
 
 export async function batchCanvasImageTaskStatus(config: AiConfig, ids: string[]) {
+    const token = useUserStore.getState().token;
     const taskIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
     if (!usesAccountProxy(config) || !taskIds.length) return [];
     const response = await fetch("/api/v1/canvas/image-tasks/status", {
@@ -1736,6 +1734,7 @@ export async function batchCanvasImageTaskStatus(config: AiConfig, ids: string[]
     }
     const payload = (await response.json()) as { code?: number; msg?: string; data?: CanvasImageTask[] };
     if (payload.code !== 0 || !Array.isArray(payload.data)) throw new ImageRequestError(payload.msg || "读取图片任务失败", payload);
+    if (token !== useUserStore.getState().token) return [];
     return Promise.all(payload.data.map((task) => syncCanvasImageTask(task)));
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { useParams } from "next/navigation";
 import { Empty, Input, Pagination, Select, Spin } from "antd";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -14,7 +14,7 @@ import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { cn } from "@/lib/utils";
 import { fetchAssetLibrary, type AssetLibraryItem } from "@/services/api/assets";
 import { fetchPromptCategories, fetchPrompts, type Prompt } from "@/services/api/prompts";
-import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
+import { previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useLocalPromptSourceStore, type LocalPromptSource } from "@/stores/use-local-prompt-source-store";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -181,13 +181,57 @@ function PanelTabButton({ label, active, theme, onClick }: { label: string; acti
     );
 }
 
-function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes: CanvasNodeData[]; selectedNodeIds: Set<string>; onFocusNode: (nodeId: string) => void; theme: CanvasTheme }) {
+const GAP = 6, INSET = 8, THUMB = 40, STEP = THUMB + 2 * INSET + GAP;
+const noopSubscribe = () => () => {};
+
+const NodeThumbnail = memo(function NodeThumbnail({ node, projectId, pool, visible }: { node: CanvasNodeData; projectId: string; pool: RefObject<HTMLImageElement[]>; visible: boolean }) {
+    const { id, title, metadata } = node;
+    const key = `canvas-node:${projectId}:${id}`, source = `${metadata?.primaryImageId || ""}:${metadata?.imageTaskResultId || ""}:${metadata?.storageKey || metadata?.content}`;
+    const src = useSyncExternalStore(visible ? subscribeImagePreviews : noopSubscribe, () => (visible ? previewUrlFor(key, source) || metadata?.content : undefined), () => undefined);
+    const slot = useRef<HTMLSpanElement>(null);
+    useLayoutEffect(() => {
+        if (!visible) return;
+        const img = pool.current.pop() ?? new Image();
+        img.className = "size-full object-cover";
+        slot.current!.append(img);
+        return () => {
+            img.removeAttribute("src");
+            img.remove();
+            pool.current.push(img);
+        };
+    }, [pool, visible]);
+    useLayoutEffect(() => {
+        const img = slot.current!.firstElementChild as HTMLImageElement | null;
+        if (!img || !src) return;
+        if (img.alt !== title) img.alt = title;
+        if (img.getAttribute("src") !== src) img.src = src;
+    }, [src, title]);
+    return <span ref={slot} className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md" />;
+});
+
+const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes: CanvasNodeData[]; selectedNodeIds: Set<string>; onFocusNode: (nodeId: string) => void; theme: CanvasTheme }) {
     const projectId = useParams<{ id: string }>().id;
     const [keyword, setKeyword] = useState("");
     const [typeFilter, setTypeFilter] = useState<string>("all");
     const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
-    const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision, getImagePreviewRevision);
+    const pool = useRef<HTMLImageElement[]>([]);
+    const listRef = useRef<HTMLDivElement>(null);
+    const selectedRef = useRef<HTMLButtonElement>(null);
+    const [focusId, setFocusId] = useState<string>();
+    const [{ height, unit }, setSize] = useState({ height: 0, unit: 1 });
+    const measure = useCallback(() => {
+        const height = listRef.current!.clientHeight;
+        const unit = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16;
+        setSize((prev) => (prev.height === height && prev.unit === unit ? prev : { height, unit }));
+    }, []);
+    useLayoutEffect(measure, [measure]);
+    const subscribe = useCallback((notify: () => void) => {
+        const el = listRef.current!;
+        const resize = new ResizeObserver(measure);
+        resize.observe(el);
+        el.addEventListener("scroll", notify, { passive: true });
+        return () => { resize.disconnect(); el.removeEventListener("scroll", notify); };
+    }, [measure]);
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
@@ -198,14 +242,13 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes:
     }, [keyword, nodes, typeFilter]);
     const treeRows = useMemo(() => {
         const filteredIds = new Set(filtered.map((node) => node.id));
-        const groups = new Set(nodes.filter((node) => node.type === CanvasNodeType.Group).map((node) => node.id));
-        const children = new Map<string, CanvasNodeData[]>();
+        const children = new Map<string, CanvasNodeData[]>(nodes.filter((node) => node.type === CanvasNodeType.Group).map((node) => [node.id, []]));
         filtered.forEach((node) => {
             const groupId = node.metadata?.groupId;
-            if (groupId && groups.has(groupId)) children.set(groupId, [...(children.get(groupId) || []), node]);
+            if (groupId && groupId !== node.id) children.get(groupId)?.push(node);
         });
         return nodes.flatMap((node) => {
-            if (node.metadata?.groupId && groups.has(node.metadata.groupId)) return [];
+            if (node.metadata?.groupId && node.metadata.groupId !== node.id && children.has(node.metadata.groupId)) return [];
             if (node.type !== CanvasNodeType.Group) return filteredIds.has(node.id) ? [{ node, depth: 0, hasChildren: false }] : [];
             const groupChildren = children.get(node.id) || [];
             if (!filteredIds.has(node.id) && !groupChildren.length) return [];
@@ -213,9 +256,32 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes:
         });
     }, [collapsedGroups, filtered, nodes]);
 
+    const maxScroll = treeRows.length ? Math.max(0, (treeRows.length * STEP + GAP) * unit - height) : 0;
+    const getRange = useMemo(() => {
+        let range = { first: 0, end: 0 };
+        return () => {
+            const y = Math.max(0, Math.min(listRef.current?.scrollTop ?? 0, maxScroll));
+            const first = Math.floor((y / unit - INSET - THUMB) / STEP) + 1;
+            const end = height ? Math.ceil(((y + height) / unit - INSET) / STEP) : 0;
+            if (first !== range.first || end !== range.end) range = { first, end };
+            return range;
+        };
+    }, [height, maxScroll, unit]);
+    const { first, end } = useSyncExternalStore(subscribe, getRange, getRange);
+
+    const selectedId = selectedNodeIds.values().next().value;
+    const byId = useMemo(() => new Map(treeRows.map(({ node }, i) => [node.id, i])), [treeRows]);
+    const selected = selectedId ? byId.get(selectedId) : undefined;
+    const focus = focusId ? byId.get(focusId) : undefined;
+    const indices = treeRows.length ? new Set([0, treeRows.length - 1]) : null;
+    if (indices) {
+        if (selected !== undefined) indices.add(selected);
+        if (focus !== undefined) indices.add(Math.max(0, focus - 1)).add(focus).add(Math.min(treeRows.length - 1, focus + 1));
+        for (let i = Math.max(0, first - 1); i < Math.min(treeRows.length, end + 1); i++) indices.add(i);
+    }
+
     useEffect(() => {
-        const selectedId = Array.from(selectedNodeIds)[0];
-        if (selectedId) rowRefs.current[selectedId]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        selectedRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }, [selectedNodeIds]);
 
     return (
@@ -228,15 +294,18 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes:
             <div className="px-3 pb-2.5">
                 <Input size="small" allowClear prefix={<Search className="size-3.5 text-stone-400" />} placeholder="搜索节点" value={keyword} onChange={(event) => setKeyword(event.target.value)} />
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-                {treeRows.length ? (
-                    <div className="space-y-1.5">
-                        {treeRows.map(({ node, depth, hasChildren }) => {
+            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+                {indices ? (
+                    <div className="relative" style={{ height: `${(treeRows.length * STEP - GAP) / 16}rem` }}>
+                        {[...indices].sort((a, b) => a - b).map((i) => {
+                            const { node, depth, hasChildren } = treeRows[i];
                             const Icon = NODE_TYPE_ICON[node.type] || FileText;
                             const hasImage = isCanvasImageNodeType(node.type) && node.metadata?.content;
                             const active = selectedNodeIds.has(node.id);
                             return (
-                                <div key={node.id} className={cn("relative flex items-center rounded-lg transition", depth && "ml-5", active ? "" : "hover:bg-black/5 dark:hover:bg-white/5")} style={active ? { background: theme.toolbar.activeBg } : undefined}>
+                                <div key={node.id} onFocus={() => setFocusId(node.id)} onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setFocusId(undefined); }}
+                                    className={cn("absolute right-0 flex items-center rounded-lg transition", depth ? "left-5" : "left-0", !active && "hover:bg-black/5 dark:hover:bg-white/5")}
+                                    style={{ top: `${(i * STEP) / 16}rem`, background: active ? theme.toolbar.activeBg : undefined }}>
                                     {depth ? <span className="pointer-events-none absolute -left-3 top-[calc(-50%-0.4rem)] h-[calc(100%+0.4rem)] w-3 rounded-bl-md border-b border-l opacity-45" style={{ borderColor: theme.node.stroke }} /> : null}
                                     {node.type === CanvasNodeType.Group && hasChildren ? (
                                         <button type="button" onClick={() => setCollapsedGroups((current) => (current.has(node.id) ? new Set([...current].filter((id) => id !== node.id)) : new Set(current).add(node.id)))} className="ml-1 grid size-6 shrink-0 place-items-center opacity-55 transition hover:opacity-100" aria-label={node.title}>
@@ -244,29 +313,18 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes:
                                         </button>
                                     ) : null}
                                     <button
-                                        ref={(element) => {
-                                            rowRefs.current[node.id] = element;
-                                        }}
+                                        ref={i === selected ? selectedRef : undefined}
                                         type="button"
                                         onClick={() => onFocusNode(node.id)}
                                         className={cn("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", node.type === CanvasNodeType.Group && hasChildren ? "pl-0" : "pl-2")}
                                     >
-                                        <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
-                                            {hasImage ? (
-                                                <img
-                                                    src={
-                                                        previewUrlFor(
-                                                            `canvas-node:${projectId}:${node.id}`,
-                                                            `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${node.metadata?.storageKey || node.metadata?.content}`,
-                                                        ) || node.metadata?.content
-                                                    }
-                                                    alt={node.title}
-                                                    className="size-full object-cover"
-                                                />
-                                            ) : (
+                                        {hasImage ? (
+                                            <NodeThumbnail node={node} projectId={projectId} pool={pool} visible={i >= first && i < end} />
+                                        ) : (
+                                            <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
                                                 <Icon className="size-5 opacity-60" />
-                                            )}
-                                        </span>
+                                            </span>
+                                        )}
                                         <span className="min-w-0 flex-1 space-y-0.5">
                                             <span className="block truncate text-sm font-medium leading-snug">{node.title || NODE_TYPE_LABEL[node.type] || "未命名节点"}</span>
                                             <span className="block truncate text-xs leading-snug opacity-50">{node.type === CanvasNodeType.Text ? node.metadata?.content || node.metadata?.prompt || "" : NODE_TYPE_LABEL[node.type] || node.type}</span>
@@ -283,7 +341,11 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, theme }: { nodes:
             </div>
         </div>
     );
-}
+}, (p, n) => p.selectedNodeIds === n.selectedNodeIds && p.onFocusNode === n.onFocusNode && p.theme === n.theme &&
+    (p.nodes === n.nodes || (p.nodes.length === n.nodes.length && p.nodes.every((a, i) => {
+        const b = n.nodes[i];
+        return a === b || (a.id === b.id && a.type === b.type && a.title === b.title && a.metadata === b.metadata);
+    }))));
 
 const CanvasAssetsTab = memo(function CanvasAssetsTab({ theme, onAssetDragStart, onAssetDragEnd }: { theme: CanvasTheme; onAssetDragStart: (payload: InsertAssetPayload) => void; onAssetDragEnd: () => void }) {
     const [source, setSource] = useState<"mine" | "library">("mine");

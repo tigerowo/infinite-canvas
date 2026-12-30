@@ -255,7 +255,7 @@ function notifyPreviewChange() {
     previewListeners.forEach((listener) => listener());
 }
 
-export async function autoSyncToCloud<T extends { storageKey: string }>(source: string | Blob, upload: () => Promise<T | null>, local?: () => Promise<T>): Promise<T | null> {
+export async function autoSyncToCloud<T extends { storageKey: string }>(source: string | Blob, upload: () => Promise<T | null>, local?: () => Promise<T>, token?: string): Promise<T | null> {
     const config = await loadStorageConfig().catch(() => null);
     if (!config?.autoSyncAllAssets || (!canUseGlobalStorage(config) && !(config.allowUserProvider && loadUserStorageProvider()))) {
         if (!local) return null;
@@ -263,6 +263,7 @@ export async function autoSyncToCloud<T extends { storageKey: string }>(source: 
         upload = local;
     }
     const owner = useUserStore.getState().token;
+    if (token !== undefined && token !== owner) return null;
     if (autoSyncOwner !== owner) {
         autoSyncRequests.clear();
         autoSyncOwner = owner;
@@ -270,7 +271,7 @@ export async function autoSyncToCloud<T extends { storageKey: string }>(source: 
     const existing = autoSyncRequests.get(source);
     if (existing) return existing as Promise<T | null>;
     const request = upload().catch((error) => {
-        reportStorageSyncFailure(error);
+        if (token === undefined || token === useUserStore.getState().token) reportStorageSyncFailure(error);
         return null;
     });
     autoSyncRequests.set(source, request);
@@ -289,17 +290,19 @@ export function clearAutoSyncCache(storageKey: string) {
 
 export async function autoSyncImage(url: string, resultId: string, storageKey?: string, mimeType?: string) {
     if (!url || storageKey) return null;
+    const token = useUserStore.getState().token;
     const inlineResult = /^data:[^,]+;base64,/i.test(url);
     const local = () => uploadImage(url, { localOnly: true, inlineResult });
     return autoSyncToCloud(`image:${resultId}`, async () => {
         try {
-            return await uploadRemoteImageToServer(url, "image", mimeType);
+            return await uploadRemoteImageToServer(url, "image", mimeType, token);
         } catch (error) {
+            if (token !== useUserStore.getState().token) return null;
             if (!url.startsWith("data:") && !url.startsWith("blob:")) throw error;
             reportStorageSyncFailure(error);
             return local();
         }
-    }, inlineResult ? local : undefined);
+    }, inlineResult ? local : undefined, token);
 }
 
 function reportStorageSyncFailure(error: unknown) {
@@ -425,9 +428,9 @@ export async function downloadGeneratedImage(url: string, basename: string, mime
     }
 }
 
-export async function uploadRemoteImageToServer(url: string, basename: string, reportedMime?: string): Promise<UploadedImage> {
+export async function uploadRemoteImageToServer(url: string, basename: string, reportedMime?: string, token?: string): Promise<UploadedImage> {
     const blob = await readRemoteImageFile(url, basename, reportedMime);
-    const uploaded = await maybeUploadImageToServer(blob, undefined, undefined, blob.name);
+    const uploaded = await maybeUploadImageToServer(blob, token, undefined, blob.name);
     if (!uploaded) throw new Error("服务端对象存储未启用");
     if (/^data:/i.test(url) && !uploaded.url.startsWith("blob:")) await store.setItem(uploaded.storageKey, blob).catch(console.warn);
     return uploaded;

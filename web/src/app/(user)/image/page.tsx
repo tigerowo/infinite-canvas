@@ -26,7 +26,7 @@ import {
     Upload,
     WandSparkles,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { App, Button, Checkbox, Drawer, Empty, Image, Input, Modal, Segmented, Tag, Typography } from "antd";
 import { imageLogStore as logStore, categoryStore, readyGenerationHistory } from "@/lib/localforage-storage";
 import { saveAs } from "file-saver";
@@ -41,6 +41,9 @@ import { IMAGE_MASK_EDIT_PROMPT_PREFIX } from "@/lib/image-reference-prompt";
 import { createZip } from "@/lib/zip";
 import {
     CreativeWorkflowWorkspace,
+    ensureImageCategory,
+    updateImageCategories,
+    type SeriesResult,
     type WorkflowExternalTaskFailure,
     type WorkflowExternalTaskStart,
     type WorkflowExternalTaskSuccess,
@@ -148,7 +151,8 @@ export default function ImagePage() {
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const addAsset = useAssetStore((state) => state.addAsset);
     const token = useUserStore((state) => state.token);
-    const userId = useUserStore((state) => state.user?.id || "");
+    const userId = useUserStore((state) => (state.token ? state.user?.id || "" : ""));
+    const owner = token ? userId : "guest";
     const isUserReady = useUserStore((state) => state.isReady);
     const [prompt, setPrompt] = useState("");
     const [references, setReferences] = useState<ReferenceImage[]>([]);
@@ -177,6 +181,10 @@ export default function ImagePage() {
     const workflowButtonRef = useRef<HTMLButtonElement>(null);
     const workflowButtonDragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null);
     const accountHistorySyncEnabledRef = useRef(false);
+    const historySessionRef = useRef<string | null>(null);
+    const deletedCategoryIdsRef = useRef(new Set<string>());
+    const deletedLogIdsRef = useRef(new Set<string>());
+    const seriesResultRef = useRef<((log: SeriesResult) => void) | null>(null);
     const saveLogChainRef = useRef<Promise<void>>(Promise.resolve());
     const pollingLogIdsRef = useRef(new Set<string>());
     const pollContextRef = useRef<WorkflowPollContext | null>(null);
@@ -187,24 +195,30 @@ export default function ImagePage() {
     const canGenerate = Boolean(prompt.trim() || config.imageWorkflowRef);
     const generationCount = Math.max(1, Math.min(10, Number(config.count) || 1));
     const pendingCount = results.filter((item) => item.status === "pending").length;
-    const pendingLogCount = logs.filter((log) => log.status === "生成中" && log.task && !log.images.length).length;
+    const pendingLogCount = pendingImageLogs(logs).length;
     const usesBackendImageTasks = (value: AiConfig) => value.channelMode === "remote" || (value.channelMode === "local" && Boolean(token));
     const imageTaskConfig = () => effectiveConfigRef.current;
 
     const restorePendingLogResults = (sourceLogs: GenerationLog[]) => {
-        const pendingLogs = sourceLogs.filter((log) => log.status === "生成中" && log.task && !log.images.length);
-        if (!pendingLogs.length) return;
-        setResults((value) => mergePendingLogResults(value, pendingLogs));
+        const index = historyIndex.get(sourceLogs);
+        const pendingLogs = pendingImageLogs(sourceLogs);
+        if (!pendingLogs.length && !(index?.finished.length ?? sourceLogs.some((log) => log.status !== "生成中"))) return;
+        setResults((value) => {
+            const finishedKeys = value.some((item) => item.status === "pending")
+                ? index?.finishedKeys ?? new Set(sourceLogs.flatMap((l) => l.status === "生成中" ? [] : imageLogIdentityKeys(l))) : null;
+            const active = finishedKeys ? value.filter((item) => item.status !== "pending" || !imageResultIdentityKeys(item).some((key) => finishedKeys.has(key))) : value;
+            if (pendingLogs.length) return mergePendingLogResults(active, pendingLogs);
+            return active.length === value.length ? value : active;
+        });
     };
 
     const pollPendingLogsOnce = (sourceLogs: GenerationLog[], context: WorkflowPollContext) => {
-        const pendingLogs = sourceLogs.filter((log) => log.status === "生成中" && log.task && !log.images.length && !pollingLogIdsRef.current.has(log.id));
+        const pendingLogs = pendingImageLogs(sourceLogs).filter((l) => !pollingLogIdsRef.current.has(l.id));
         if (!pendingLogs.length) return;
         void pollImageTaskLogsOnce(pendingLogs, context);
     };
 
     useEffect(() => {
-        void refreshCategories();
         try {
             const storedLayout = window.localStorage?.getItem(WORKBENCH_LAYOUT_KEY);
             if (storedLayout === "side" || storedLayout === "bottom") setWorkbenchLayoutState(storedLayout);
@@ -250,13 +264,23 @@ export default function ImagePage() {
 
     useEffect(() => {
         if (!isUserReady) return;
-        if (!token) setResults([]);
+        const nextSession = `${token}:${userId}`;
+        if (historySessionRef.current !== null && historySessionRef.current !== nextSession) {
+            logsRef.current = [];
+            deletedLogIdsRef.current = new Set();
+            deletedCategoryIdsRef.current = new Set();
+            setPrompt(""); setReferences([]); setMaskEditTarget(null); setResults([]);
+            setLogs([]); setCategories([]); setPreviewLog(null); setSelectedLogIds([]);
+            setActiveResultCategoryId(null); setDeleteConfirmOpen(false);
+        }
+        historySessionRef.current = nextSession;
         if (token) {
             void loadAccountImageHistory().then((items) => syncBackendImageTasks(items));
             return;
         }
+        void refreshCategories();
         void refreshLogs().then((items) => syncBackendImageTasks(items));
-    }, [isUserReady, token]);
+    }, [isUserReady, token, userId]);
 
     useEffect(() => {
         if (!pendingCount && !pendingLogCount) return;
@@ -477,7 +501,7 @@ export default function ImagePage() {
         setNow(Date.now());
 
         const settled = await Promise.allSettled(pendingLogs.map((log, index) => createPersistentImageTask(log, snapshot, index, taskCount, workflowToken)));
-        if (!active()) return;
+        if (!active() || token !== useUserStore.getState().token) return;
         const createdCount = settled.filter((item) => item.status === "fulfilled").length;
         if (createdCount) message.success(`已创建 ${createdCount} 个图片任务`);
         if (createdCount < pendingLogs.length) message.warning(`${pendingLogs.length - createdCount} 个图片任务创建失败`);
@@ -485,6 +509,8 @@ export default function ImagePage() {
 
     const createPersistentImageTask = async (pendingLog: GenerationLog, snapshot: RequestSnapshot, index: number, taskCount: number, workflowToken: string) => {
         const active = () => !snapshot.workflowRef || useUserStore.getState().token === workflowToken;
+        const abort = new AbortController();
+        const stop = useUserStore.subscribe((s) => { if (s.token !== token) abort.abort(); });
         try {
             let task: CanvasImageTask;
             if (snapshot.workflowRef) {
@@ -504,28 +530,29 @@ export default function ImagePage() {
                     sourceId: pendingLog.id,
                     clientTaskId: imageLogTaskId(pendingLog),
                 });
-                if (!active()) throw new Error("登录状态已变化");
                 task = { id: created.id, status: created.status, progress: created.progress, source: "workflow", source_id: pendingLog.id };
             } else {
                 task = await createCanvasImageTask(
                     { ...snapshot.requestConfig, seedIndex: index, seedCount: taskCount, count: "1" } as AiConfig & { seedIndex?: number; seedCount?: number },
                     snapshot.text,
                     snapshot.references,
-                    { source: "image-workbench", sourceId: pendingLog.id, clientTaskId: imageLogTaskId(pendingLog) },
+                    { source: "image-workbench", sourceId: pendingLog.id, clientTaskId: imageLogTaskId(pendingLog), signal: abort.signal },
                 );
             }
             const nextLog = { ...pendingLog, task, lastPolledAt: Date.now() };
-            await saveLog(nextLog, active);
-            if (!active()) throw new Error("登录状态已变化");
+            await saveLog(nextLog);
+            if (!active() || token !== useUserStore.getState().token) return nextLog;
             setResults((value) => updateResultByLogId(value, pendingLog.id, { taskLogId: nextLog.id, task, progress: task.progress, lastPolledAt: nextLog.lastPolledAt }));
             return nextLog;
         } catch (error) {
-            if (!active()) throw error;
+            if (!active() || abort.signal.aborted) throw error;
             const nextLog = { ...pendingLog, status: "失败" as const, durationMs: Date.now() - pendingLog.createdAt, failCount: 1, errors: [errorMessage(error)], errorDetails: [errorDetail(error)], lastPolledAt: Date.now() };
-            await saveLog(nextLog, active);
-            if (!active()) throw error;
+            await saveLog(nextLog);
+            if (token !== useUserStore.getState().token) throw error;
             setResults((value) => updateResultByLogId(value, pendingLog.id, { status: "failed", error: nextLog.errors[0], errorDetail: nextLog.errorDetails?.[0], durationMs: nextLog.durationMs, lastPolledAt: nextLog.lastPolledAt }));
             throw error;
+        } finally {
+            stop();
         }
     };
     const submitGenerationBatch = async (snapshot: RequestSnapshot) => {
@@ -579,7 +606,7 @@ export default function ImagePage() {
                         categoryIds: activeResultCategoryId ? [activeResultCategoryId] : [],
                     }),
                 );
-                message.success("图片已生成");
+                if (token === useUserStore.getState().token) message.success("图片已生成");
             } catch (err) {
                 const errMsg = errorMessage(err);
                 const errDetail = errorDetail(err);
@@ -601,7 +628,7 @@ export default function ImagePage() {
                         categoryIds: activeResultCategoryId ? [activeResultCategoryId] : [],
                     }),
                 );
-                message.error(errMsg || "生成失败");
+                if (token === useUserStore.getState().token) message.error(errMsg || "生成失败");
             } finally {
                 // 任务完成，从进行中状态移除
                 setResults((value) => value.filter((item) => item.id !== id));
@@ -669,10 +696,12 @@ export default function ImagePage() {
         setSyncingImageIds((ids) => Array.from(new Set([...ids, image.id])));
         const hideLoading = message.loading("正在同步图片到云端存储...", 0);
         try {
-            const uploaded = await uploadRemoteImageToServer(image.dataUrl, "image-" + (index + 1), image.mimeType);
+            const uploaded = await uploadRemoteImageToServer(image.dataUrl, "image-" + (index + 1), image.mimeType, token);
+            if (token !== useUserStore.getState().token) return null;
             message.success("图片已同步到云端存储");
             return { ...image, dataUrl: uploaded.url, storageKey: uploaded.storageKey, width: uploaded.width || image.width, height: uploaded.height || image.height, bytes: uploaded.bytes || image.bytes, mimeType: uploaded.mimeType || image.mimeType };
         } catch (error) {
+            if (token !== useUserStore.getState().token) return null;
             const errorMessage = error instanceof Error ? error.message : "";
             if (errorMessage.includes("服务端对象存储未启用") || errorMessage.includes("用户对象存储配置不完整")) {
                 message.error("未添加云存储");
@@ -692,15 +721,25 @@ export default function ImagePage() {
         setResults((value) => updateResult(value, resultId, { image: synced }));
     };
 
+    const queueLogWrite = (write: () => Promise<void>) => {
+        saveLogChainRef.current = saveLogChainRef.current.catch(() => undefined).then(write);
+        return saveLogChainRef.current;
+    };
+
     const syncLogImage = async (log: GenerationLog, image: GeneratedImage, index: number) => {
         const synced = await syncImage(image, index);
-        if (!synced) return;
-        const nextLog = { ...log, images: log.images.map((item) => item.id === image.id ? synced : item) };
-        await logStore.setItem(log.id, serializeLog(nextLog));
-        const nextLogs = logs.map((item) => item.id === log.id ? nextLog : item);
-        setLogs(nextLogs);
-        await persistImageHistory(nextLogs, categories);
-        if (previewLog?.id === log.id) setPreviewLog(nextLog);
+        if (!synced || token !== useUserStore.getState().token || !owner) return;
+        await queueLogWrite(async () => {
+            if (token !== useUserStore.getState().token) return;
+            const latest = logsRef.current.find((item) => item.id === log.id);
+            if (!latest) return;
+            const nextLog = { ...latest, localOwner: owner, images: latest.images.map((item) => item.id === image.id ? synced : item) };
+            logsRef.current = logsRef.current.map((item) => (item.id === log.id ? nextLog : item));
+            setLogs((prev) => prev.map((item) => (item.id === log.id ? { ...item, images: nextLog.images } : item)));
+            setPreviewLog((prev) => (prev?.id === log.id ? { ...prev, images: nextLog.images } : prev));
+            await logStore.setItem(log.id, serializeLog(nextLog));
+            await persistImageHistory([nextLog], categories);
+        });
     };
 
     const insertPickedAsset = async (payload: InsertAssetPayload) => {
@@ -752,25 +791,38 @@ export default function ImagePage() {
         await Promise.all(tasks.map((task) => deleteCanvasImageTask(imageTaskConfig(), task).catch(() => undefined)));
     };
 
-    const deleteAccountImageLogs = async (items: GenerationLog[]) => {
-        if (!token) return;
+    const deleteStoredLogs = async (items: GenerationLog[]) => {
+        const deleted = deletedLogIdsRef.current;
         const ids = Array.from(new Set(items.flatMap((item) => [item.id, item.task?.id].filter((id): id is string => Boolean(id)))));
         if (!ids.length) return;
-        await studio.remove(inputs => deleteImageGenerationLogs(token, ids, inputs)).catch(() => undefined);
+        ids.forEach((id) => deleted.add(id));
+        const nextLogs = logsRef.current.filter((log) => !deleted.has(log.id));
+        const imageKeys = disposableLogStorageKeys(items, nextLogs).filter(key => !studio.has(key));
+        const previewKeys = items.flatMap((log) => log.images.map((image) => `image-result:${image.id}`));
+        logsRef.current = nextLogs;
+        setLogs((prev) => prev.filter((log) => !deleted.has(log.id)));
+        try {
+            await queueLogWrite(async () => {
+                if (token) await studio.remove(inputs => deleteImageGenerationLogs(token, ids, inputs));
+                await Promise.all(items.map((log) => logStore.removeItem(log.id)));
+            });
+        } catch {
+            ids.forEach((id) => deleted.delete(id));
+            if (token === useUserStore.getState().token) {
+                message.error("删除生成记录失败");
+                await refreshLogs();
+            }
+            return;
+        }
+        if (token !== useUserStore.getState().token) return;
+        await Promise.all([deleteBackendImageTasks(items), deleteStoredImages(imageKeys, token), deleteImagePreviews(previewKeys)]);
+        if (token === useUserStore.getState().token) setReferences((value) => value.filter((item) => !item.storageKey || !imageKeys.includes(item.storageKey)));
     };
 
     const deleteSelectedLogs = () => {
+        if (token !== useUserStore.getState().token) return;
         const selected = new Set(selectedLogIds);
-        const deletedLogs = logs.filter(log => selected.has(log.id));
-        const nextLogs = logs.filter(log => !selected.has(log.id));
-        const imageKeys = disposableLogStorageKeys(deletedLogs, nextLogs).filter(key => !studio.has(key));
-        const previewKeys = deletedLogs.flatMap((log) => log.images.map((image) => `image-result:${image.id}`));
-        void Promise.all([deleteBackendImageTasks(deletedLogs), deleteAccountImageLogs(deletedLogs), deleteStoredImages(imageKeys), deleteImagePreviews(previewKeys), ...deletedLogs.map((log) => logStore.removeItem(log.id))]).then(async () => {
-            setLogs(nextLogs);
-            setReferences((value) => value.filter((item) => !item.storageKey || !imageKeys.includes(item.storageKey)));
-            await persistImageHistory(nextLogs, categories);
-            await refreshLogs();
-        });
+        void deleteStoredLogs(logsRef.current.filter((log) => selected.has(log.id)));
         if (previewLog && selectedLogIds.includes(previewLog.id)) {
             setPreviewLog(null);
             setResults((value) => value.filter((item) => item.status === "pending"));
@@ -787,16 +839,11 @@ export default function ImagePage() {
             cancelText: "取消",
             okButtonProps: { danger: true },
             onOk: async () => {
-                const nextLogs = logs.filter((item) => item.id !== log.id);
-                const imageKeys = disposableLogStorageKeys([log], nextLogs).filter(key => !studio.has(key));
-                const previewKeys = log.images.map((image) => `image-result:${image.id}`);
-                await Promise.all([deleteBackendImageTasks([log]), deleteAccountImageLogs([log]), deleteStoredImages(imageKeys), deleteImagePreviews(previewKeys), logStore.removeItem(log.id)]);
-                setLogs(nextLogs);
-                setReferences((value) => value.filter((item) => !item.storageKey || !imageKeys.includes(item.storageKey)));
-                await persistImageHistory(nextLogs, categories);
+                if (token !== useUserStore.getState().token) return;
+                await deleteStoredLogs([log]);
+                if (token !== useUserStore.getState().token) return;
                 setSelectedLogIds((value) => value.filter((id) => id !== log.id));
                 if (previewLog?.id === log.id) setPreviewLog(null);
-                await refreshLogs();
             },
         });
     };
@@ -814,36 +861,67 @@ export default function ImagePage() {
 
     const saveLog = async (log: GenerationLog, active: () => boolean = () => true) => {
         if (!active()) return;
-        const persistedLog = await persistLogImages(log);
+        const deletedLogs = deletedLogIdsRef.current, deletedCategories = deletedCategoryIdsRef.current;
+        let logOwner = owner || (useUserStore.getState().token === token ? useUserStore.getState().user?.id || "" : "");
+        if (token && !logOwner && useUserStore.getState().token === token) {
+            await useUserStore.getState().hydrateUser();
+            logOwner = useUserStore.getState().token === token ? useUserStore.getState().user?.id || "" : "";
+        }
         if (!active()) return;
-        const prevChain = saveLogChainRef.current;
-        const nextChain = (async () => {
-            await prevChain.catch(() => undefined);
-            if (!active()) return;
-            const storedLogs = await readStoredLogs();
-            if (!active()) return;
-            const keys = new Set(imageLogIdentityKeys(log));
-            const duplicateLogs = storedLogs.filter((item) => item.id !== log.id && imageLogIdentityKeys(item).some((key) => keys.has(key)));
-            const nextLogs = dedupeGenerationLogs([persistedLog, ...storedLogs.filter((item) => item.id !== log.id)]);
-            if (!active()) return;
-            setLogs(nextLogs);
-            await Promise.all(duplicateLogs.map((item) => logStore.removeItem(item.id)));
-            if (!active()) return;
-            await logStore.setItem(log.id, serializeLog(persistedLog));
-            if (!active()) return;
-            if (hasInlineImageData(persistedLog)) return void message.error("图片未转存，请先下载原图");
-            await persistImageHistory([persistedLog], categories);
-        })();
-        saveLogChainRef.current = nextChain;
-        await nextChain;
+        const persistedLog = { ...(await persistLogImages(log)), localOwner: logOwner };
+        if (!active()) return;
+        await queueLogWrite(async () => {
+            if (!active() || deletedLogs.has(log.id)) return;
+            const same = token === useUserStore.getState().token;
+            const base = same ? logsRef.current : [];
+            const pos = base.findIndex((item) => item.id === persistedLog.id);
+            const latest = base[pos];
+            const latestCategoryIds = latest?.categoryIds ?? persistedLog.categoryIds;
+            persistedLog.categoryIds = latestCategoryIds.filter((id) => !deletedCategories.has(id));
+            if (logOwner) {
+                const keys = new Set(imageLogIdentityKeys(persistedLog));
+                const index = historyIndex.get(base);
+                const previous = latest ? imageLogIdentityKeys(latest) : [];
+                const fast = index && latest?.status === "生成中" && persistedLog.status === "生成中" &&
+                    latest.createdAt === persistedLog.createdAt && keys.size === previous.length && previous.every((k) => keys.has(k));
+                const dupes = fast ? [] : base.filter((item) => item.id !== persistedLog.id && imageLogIdentityKeys(item).some((k) => keys.has(k)));
+                if (same) {
+                    if (persistedLog.status !== "生成中" && persistedLog.workflowId) seriesResultRef.current?.(persistedLog);
+                    const merge = (rows: GenerationLog[]) => dedupeGenerationLogs([persistedLog, ...rows.filter((r) => r.id !== persistedLog.id)]);
+                    const next = fast ? base.slice() : merge(base);
+                    if (fast) {
+                        let first = pos;
+                        while (first > 0 && base[first - 1].createdAt === persistedLog.createdAt) first--;
+                        next.copyWithin(first + 1, first, pos);
+                        next[first] = persistedLog;
+                        if (first === pos || base.slice(first, pos).every((l) => l.status === "生成中")) historyIndex.set(next, index);
+                    }
+                    logsRef.current = next;
+                    setLogs((prev) => prev === base ? next : merge(prev));
+                }
+                await Promise.all([logStore.setItem(persistedLog.id, serializeLog(persistedLog)), ...dupes.map((item) => logStore.removeItem(item.id))]);
+                if (!active() || deletedLogs.has(log.id)) return;
+            }
+            if (hasInlineImageData(persistedLog)) {
+                if (token === useUserStore.getState().token) message.error("图片未转存，请先下载原图");
+            } else {
+                await persistImageHistory([persistedLog], categories);
+            }
+        });
     };
 
     const refreshLogs = async () => {
-        const nextLogs = await readStoredLogs();
-        if (token === useUserStore.getState().token) setLogs(nextLogs);
-        return nextLogs;
+        const nextLogs = (await readStoredLogs()).filter((log) => !deletedLogIdsRef.current.has(log.id));
+        if (token !== useUserStore.getState().token) return nextLogs;
+        const merged = logsRef.current.length ? dedupeGenerationLogs([...logsRef.current, ...nextLogs]) : nextLogs;
+        logsRef.current = merged;
+        setLogs(merged);
+        return merged;
     };
-    const refreshCategories = async () => setCategories(await readStoredCategories());
+    const refreshCategories = async () => {
+        const nextCategories = await readStoredCategories();
+        if (token === useUserStore.getState().token) setCategories(nextCategories);
+    };
 
     const loadAccountImageHistory = async () => {
         try {
@@ -851,18 +929,22 @@ export default function ImagePage() {
             const remoteLogs = await fetchImageGenerationLogs<GenerationLog>(token);
             if (token !== useUserStore.getState().token) return;
             const localLogs = await readStoredLogs();
-            const storedCategories = await readStoredCategories();
             if (token !== useUserStore.getState().token) return;
             const mergedLogs = await reconcileGenerationLogs(token, "images", remoteLogs, localLogs, mergeGenerationLogs, serializeLog);
             if (token !== useUserStore.getState().token) return;
-            const categorized = withWorkflowLogCategories(mergedLogs, storedCategories);
-            await replaceStoredImageHistory(categorized.logs, categorized.categories, localLogs);
+            const deleted = deletedLogIdsRef.current;
+            const categorized = await updateImageCategories(owner, (items) =>
+                withWorkflowLogCategories(mergedLogs.filter((log) => !deleted.has(log.id)), items));
             if (token !== useUserStore.getState().token) return;
             setCategories(categorized.categories);
-            setLogs(categorized.logs);
-            return categorized.logs;
+            await replaceStoredImageHistory(categorized.logs, deleted, localLogs);
+            if (token !== useUserStore.getState().token) return;
+            const finalLogs = dedupeGenerationLogs([...logsRef.current, ...categorized.logs].filter((log) => !deleted.has(log.id)));
+            logsRef.current = finalLogs;
+            setLogs(finalLogs);
+            return finalLogs;
         } catch {
-            if (token === useUserStore.getState().token) return refreshLogs();
+            if (token === useUserStore.getState().token) { void refreshCategories(); return refreshLogs(); }
         }
     };
 
@@ -873,18 +955,21 @@ export default function ImagePage() {
 
     const syncBackendImageTasks = async (baseLogs?: GenerationLog[]) => {
         const currentConfig = imageTaskConfig();
-        if (!token) return baseLogs || logsRef.current;
+        if (!token || token !== useUserStore.getState().token) return baseLogs || logsRef.current;
         try {
             const tasks = await listCanvasImageTasks(currentConfig, ["image-workbench", "workflow"]);
-            const recoverableTasks = tasks.filter(isRecoverableImageTask);
-            if (token !== useUserStore.getState().token || !recoverableTasks.length) return baseLogs || logsRef.current;
-            const currentLogs = baseLogs || (await readStoredLogs());
-            const mergedLogs = mergeBackendImageTasks(currentLogs, recoverableTasks, currentConfig);
+            if (token !== useUserStore.getState().token || !tasks.length) return baseLogs || logsRef.current;
+            const finishedIds = new Set(logsRef.current.filter((log) => log.status !== "生成中").flatMap(imageLogIdentityKeys));
+            deletedLogIdsRef.current.forEach((id) => finishedIds.add(id));
+            const recoverableTasks = tasks.filter((task) => isRecoverableImageTask(task) && !imageTaskIdentityKeys(task).some((key) => finishedIds.has(key)));
+            if (!recoverableTasks.length) return logsRef.current;
+            const mergedLogs = mergeBackendImageTasks(logsRef.current, recoverableTasks, currentConfig);
             const taskIds = new Set(recoverableTasks.flatMap(imageTaskIdentityKeys));
             const recoveredLogs = mergedLogs.filter((log) => imageLogIdentityKeys(log).some((key) => taskIds.has(key)));
-            await Promise.all(recoveredLogs.map((log) => logStore.setItem(log.id, serializeLog(log))));
+            logsRef.current = mergedLogs;
             setLogs(mergedLogs);
             setResults((value) => mergePendingLogResults(value, recoveredLogs));
+            await Promise.all(recoveredLogs.map((log) => logStore.setItem(log.id, serializeLog(log))));
             return mergedLogs;
         } catch {
             return baseLogs || logsRef.current;
@@ -927,7 +1012,7 @@ export default function ImagePage() {
             const taskById = new Map(tasks.map((task) => [task.id, task]));
             await Promise.all(
                 pendingLogs.map(async (log) => {
-                    const logActive = () => useUserStore.getState().token === context.token && (!log.providerWorkflowRef || !context.signal.aborted);
+                    const logActive = () => active() && !deletedLogIdsRef.current.has(log.id);
                     if (!logActive()) return;
                     const task = taskById.get(imageLogTaskId(log));
                     if (!task) {
@@ -966,14 +1051,11 @@ export default function ImagePage() {
             message.error("请输入分类名称");
             return null;
         }
-        const existing = categories.find((item) => item.name === trimmedName);
-        if (existing) return existing;
-        const nextCategory = { id: nanoid(), name: trimmedName, createdAt: Date.now() };
-        const nextCategories = [...categories, nextCategory];
-        setCategories(nextCategories);
-        await categoryStore.setItem(CATEGORY_STORE_KEY, nextCategories);
-        await persistImageHistory(logs, nextCategories);
-        return nextCategory;
+        if (token !== useUserStore.getState().token || !owner) return null;
+        const { categories, category } = await ensureImageCategory(trimmedName, owner);
+        if (token !== useUserStore.getState().token) return null;
+        setCategories(categories);
+        return category ?? null;
     };
 
     const renameCategory = async (category: GenerationCategory, name: string) => {
@@ -982,10 +1064,12 @@ export default function ImagePage() {
             message.error("请输入分类名称");
             return;
         }
-        const nextCategories = categories.map((item) => (item.id === category.id ? { ...item, name: trimmedName } : item));
-        setCategories(nextCategories);
-        await categoryStore.setItem(CATEGORY_STORE_KEY, nextCategories);
-        await persistImageHistory(logs, nextCategories);
+        if (token !== useUserStore.getState().token || !owner) return;
+        const { categories } = await updateImageCategories(owner, (items) => ({
+            categories: token === useUserStore.getState().token ? items.map((item) => item.id === category.id ? { ...item, name: trimmedName } : item) : items,
+        }));
+        if (token !== useUserStore.getState().token) return;
+        setCategories(categories);
         message.success("已重命名分类");
     };
 
@@ -997,31 +1081,47 @@ export default function ImagePage() {
             cancelText: "取消",
             okButtonProps: { danger: true },
             onOk: async () => {
-                const nextCategories = categories.filter((item) => item.id !== category.id);
-                const nextLogs = logs.map((log) => ({ ...log, categoryIds: log.categoryIds.filter((id) => id !== category.id) }));
-                setCategories(nextCategories);
-                setLogs(nextLogs);
-                await categoryStore.setItem(CATEGORY_STORE_KEY, nextCategories);
-                await Promise.all(nextLogs.map((log) => logStore.setItem(log.id, serializeLog(log))));
-                await persistImageHistory(nextLogs, nextCategories);
-                message.success("已删除分类");
+                if (token !== useUserStore.getState().token || !owner) return;
+                await queueLogWrite(async () => {
+                    const deleted = deletedCategoryIdsRef.current;
+                    const { categories: nextCategories, logs } = await updateImageCategories(owner, (items) => token === useUserStore.getState().token
+                        ? { categories: items.filter((item) => item.id !== category.id), logs: logsRef.current }
+                        : { categories: items, logs: null });
+                    if (!logs) return;
+                    const affectedLogs = logs.filter((log) => log.categoryIds.includes(category.id)).map((log) => ({ ...log, localOwner: owner, categoryIds: log.categoryIds.filter((id) => id !== category.id) }));
+                    const same = token === useUserStore.getState().token;
+                    deleted.add(category.id);
+                    if (same) setCategories(nextCategories);
+                    if (same && affectedLogs.length) {
+                        logsRef.current = logsRef.current.map((log) => ({ ...log, categoryIds: log.categoryIds.filter((id) => id !== category.id) }));
+                        setLogs((prev) => prev.map((log) => ({ ...log, categoryIds: log.categoryIds.filter((id) => id !== category.id) })));
+                    }
+                    await Promise.all(affectedLogs.map((log) => logStore.setItem(log.id, serializeLog(log))));
+                    if (affectedLogs.length) await persistImageHistory(affectedLogs, nextCategories);
+                    if (token === useUserStore.getState().token) message.success("已删除分类");
+                });
             },
         });
     };
 
-    const updateLogCategories = async (log: GenerationLog, categoryIds: string[]) => {
-        const nextLog = { ...log, categoryIds };
-        const nextLogs = logs.map((item) => (item.id === log.id ? nextLog : item));
-        setLogs(nextLogs);
-        await logStore.setItem(log.id, serializeLog(nextLog));
-        await persistImageHistory(nextLogs, categories);
-        await refreshLogs();
-        message.success(categoryIds.length ? "已更新分类" : "已移至未分类");
+    const updateLogCategories = async (log: GenerationLog, categoryIds: string[] | ((current: string[]) => string[])) => {
+        if (token !== useUserStore.getState().token || !owner) return;
+        await queueLogWrite(async () => {
+            if (token !== useUserStore.getState().token) return;
+            const latest = logsRef.current.find((item) => item.id === log.id);
+            if (!latest) return;
+            const nextIds = (typeof categoryIds === "function" ? categoryIds(latest.categoryIds) : categoryIds).filter((id) => !deletedCategoryIdsRef.current.has(id));
+            const nextLog = { ...latest, localOwner: owner, categoryIds: nextIds };
+            logsRef.current = logsRef.current.map((item) => (item.id === log.id ? nextLog : item));
+            setLogs((prev) => prev.map((item) => (item.id === log.id ? nextLog : item)));
+            await logStore.setItem(log.id, serializeLog(nextLog));
+            await persistImageHistory([nextLog], categories);
+            if (token === useUserStore.getState().token) message.success(nextIds.length ? "已更新分类" : "已移至未分类");
+        });
     };
 
     const toggleLogCategory = async (log: GenerationLog, categoryId: string) => {
-        const nextCategoryIds = log.categoryIds.includes(categoryId) ? log.categoryIds.filter((id) => id !== categoryId) : [...log.categoryIds, categoryId];
-        await updateLogCategories(log, nextCategoryIds);
+        await updateLogCategories(log, (current) => (current.includes(categoryId) ? current.filter((id) => id !== categoryId) : [...current, categoryId]));
     };
 
     const previewGenerationLog = async (log: GenerationLog) => {
@@ -1135,6 +1235,7 @@ export default function ImagePage() {
     };
 
     const handleWorkflowTaskSuccess = (task: WorkflowExternalTaskSuccess) => {
+        if (token !== useUserStore.getState().token) return;
         setResults((value) => {
             const next = [...value];
             task.images.forEach((image, index) => {
@@ -1193,129 +1294,71 @@ export default function ImagePage() {
         );
     };
 
+    const workbench = (
+        <WorkbenchPanel
+            layout={workbenchLayout}
+            prompt={prompt}
+            references={references}
+            config={effectiveConfig}
+            model={model}
+            canGenerate={canGenerate}
+            pendingCount={pendingCount}
+            updateConfig={updateConfig}
+            openConfigDialog={openConfigDialog}
+            onLayoutChange={setWorkbenchLayout}
+            onPromptChange={setPrompt}
+            onOpenPromptLibrary={(mode = "prompt") => { setPromptDialogMode(mode); setPromptDialogOpen(true); }}
+            onOpenAssetPicker={() => setAssetPickerOpen(true)}
+            onPastePrompt={() => void pastePromptFromClipboard()}
+            onClearPrompt={clearPrompt}
+            onPasteReferences={() => void addReferences("clipboard")}
+            onUploadReferences={() => fileInputRef.current?.click()}
+            onRemoveReference={(id) => void removeReference(id)}
+            onGenerate={() => void generate()}
+            uploadingCount={uploadingCount}
+        />
+    );
+    const output = (
+        <ResultsPanel
+            className={workbenchLayout === "side" ? undefined : "min-h-[360px] flex-1 pb-40 lg:pb-44"}
+            results={results}
+            logs={logs}
+            categories={categories}
+            resultViewMode={resultViewMode}
+            activeCategoryId={activeResultCategoryId}
+            pendingCount={pendingCount}
+            now={now}
+            selectedLogIds={selectedLogIds}
+            activeLogId={previewLog?.id}
+            onSelectedLogIdsChange={setSelectedLogIds}
+            onCreateSession={createSession}
+            onResultViewModeChange={setResultViewMode}
+            onActiveCategoryChange={setActiveResultCategoryId}
+            onCreateCategory={createCategory}
+            onRenameCategory={(category, name) => void renameCategory(category, name)}
+            onDeleteCategory={deleteCategory}
+            onToggleLogCategory={(log, categoryId) => void toggleLogCategory(log, categoryId)}
+            onClearLogCategories={(log) => void updateLogCategories(log, [])}
+            onDeleteSelected={() => setDeleteConfirmOpen(true)}
+            onDeleteLog={deleteLog}
+            onPreviewLog={(log) => void previewGenerationLog(log)}
+            onRetryLog={(log) => void retryLog(log)}
+            onCopyPrompt={copyPrompt}
+            onEdit={addResultToReferences}
+            onMaskEdit={openMaskEdit}
+            onDownload={downloadImage}
+            onSaveAsset={saveResultToAssets}
+            syncingImageIds={syncingImageIds}
+            onSyncResult={syncResultImage}
+            onSyncLog={syncLogImage}
+            onRetry={retryResult}
+        />
+    );
+
     return (
         <div className="flex h-full flex-col overflow-hidden bg-stone-50 text-stone-900 dark:bg-stone-950 dark:text-stone-100">
             <main className={`${workbenchLayout === "side" ? "grid grid-cols-1 lg:grid-cols-[420px_minmax(0,1fr)]" : "relative flex flex-col"} min-h-0 flex-1 gap-3 overflow-y-auto p-3 lg:overflow-hidden`}>
-                {workbenchLayout === "side" ? (
-                    <>
-                        <WorkbenchPanel
-                            layout="side"
-                            currentLayout={workbenchLayout}
-                            prompt={prompt}
-                            references={references}
-                            config={effectiveConfig}
-                            model={model}
-                            canGenerate={canGenerate}
-                            pendingCount={pendingCount}
-                            updateConfig={updateConfig}
-                            openConfigDialog={openConfigDialog}
-                            onLayoutChange={setWorkbenchLayout}
-                            onPromptChange={setPrompt}
-                            onOpenPromptLibrary={(mode = "prompt") => { setPromptDialogMode(mode); setPromptDialogOpen(true); }}
-                            onOpenAssetPicker={() => setAssetPickerOpen(true)}
-                            onPastePrompt={() => void pastePromptFromClipboard()}
-                            onClearPrompt={clearPrompt}
-                            onPasteReferences={() => void addReferences("clipboard")}
-                            onUploadReferences={() => fileInputRef.current?.click()}
-                            onRemoveReference={(id) => void removeReference(id)}
-                            onGenerate={() => void generate()}
-                            uploadingCount={uploadingCount}
-                        />
-                        <ResultsPanel
-                            results={results}
-                            logs={logs}
-                            categories={categories}
-                            resultViewMode={resultViewMode}
-                            activeCategoryId={activeResultCategoryId}
-                            pendingCount={pendingCount}
-                            now={now}
-                            selectedLogIds={selectedLogIds}
-                            activeLogId={previewLog?.id}
-                            onSelectedLogIdsChange={setSelectedLogIds}
-                            onCreateSession={createSession}
-                            onResultViewModeChange={setResultViewMode}
-                            onActiveCategoryChange={setActiveResultCategoryId}
-                            onCreateCategory={createCategory}
-                            onRenameCategory={(category, name) => void renameCategory(category, name)}
-                            onDeleteCategory={deleteCategory}
-                            onToggleLogCategory={(log, categoryId) => void toggleLogCategory(log, categoryId)}
-                            onClearLogCategories={(log) => void updateLogCategories(log, [])}
-                            onDeleteSelected={() => setDeleteConfirmOpen(true)}
-                            onDeleteLog={deleteLog}
-                            onPreviewLog={(log) => void previewGenerationLog(log)}
-                            onRetryLog={(log) => void retryLog(log)}
-                            onCopyPrompt={copyPrompt}
-                            onEdit={addResultToReferences}
-                            onMaskEdit={openMaskEdit}
-                            onDownload={downloadImage}
-                            onSaveAsset={saveResultToAssets}
-                            syncingImageIds={syncingImageIds}
-                            onSyncResult={syncResultImage}
-                            onSyncLog={syncLogImage}
-                            onRetry={retryResult}
-                        />
-                    </>
-                ) : (
-                    <>
-                        <ResultsPanel
-                            className="min-h-[360px] flex-1 pb-40 lg:pb-44"
-                            results={results}
-                            logs={logs}
-                            categories={categories}
-                            resultViewMode={resultViewMode}
-                            activeCategoryId={activeResultCategoryId}
-                            pendingCount={pendingCount}
-                            now={now}
-                            selectedLogIds={selectedLogIds}
-                            activeLogId={previewLog?.id}
-                            onSelectedLogIdsChange={setSelectedLogIds}
-                            onCreateSession={createSession}
-                            onResultViewModeChange={setResultViewMode}
-                            onActiveCategoryChange={setActiveResultCategoryId}
-                            onCreateCategory={createCategory}
-                            onRenameCategory={(category, name) => void renameCategory(category, name)}
-                            onDeleteCategory={deleteCategory}
-                            onToggleLogCategory={(log, categoryId) => void toggleLogCategory(log, categoryId)}
-                            onClearLogCategories={(log) => void updateLogCategories(log, [])}
-                            onDeleteSelected={() => setDeleteConfirmOpen(true)}
-                            onDeleteLog={deleteLog}
-                            onPreviewLog={(log) => void previewGenerationLog(log)}
-                            onRetryLog={(log) => void retryLog(log)}
-                            onCopyPrompt={copyPrompt}
-                            onEdit={addResultToReferences}
-                            onMaskEdit={openMaskEdit}
-                            onDownload={downloadImage}
-                            onSaveAsset={saveResultToAssets}
-                            syncingImageIds={syncingImageIds}
-                            onSyncResult={syncResultImage}
-                            onSyncLog={syncLogImage}
-                            onRetry={retryResult}
-                        />
-                        <WorkbenchPanel
-                            layout="bottom"
-                            currentLayout={workbenchLayout}
-                            prompt={prompt}
-                            references={references}
-                            config={effectiveConfig}
-                            model={model}
-                            canGenerate={canGenerate}
-                            pendingCount={pendingCount}
-                            updateConfig={updateConfig}
-                            openConfigDialog={openConfigDialog}
-                            onLayoutChange={setWorkbenchLayout}
-                            onPromptChange={setPrompt}
-                            onOpenPromptLibrary={(mode = "prompt") => { setPromptDialogMode(mode); setPromptDialogOpen(true); }}
-                            onOpenAssetPicker={() => setAssetPickerOpen(true)}
-                            onPastePrompt={() => void pastePromptFromClipboard()}
-                            onClearPrompt={clearPrompt}
-                            onPasteReferences={() => void addReferences("clipboard")}
-                            onUploadReferences={() => fileInputRef.current?.click()}
-                            onRemoveReference={(id) => void removeReference(id)}
-                            onGenerate={() => void generate()}
-                            uploadingCount={uploadingCount}
-                        />
-                    </>
-                )}
+                {workbenchLayout === "side" ? <>{workbench}{output}</> : <>{output}{workbench}</>}
             </main>
             <button
                 ref={workflowButtonRef}
@@ -1345,17 +1388,13 @@ export default function ImagePage() {
                 <CreativeWorkflowWorkspace
                     embedded
                     hideTaskList
+                    seriesResultRef={seriesResultRef}
                     onWorkflowTaskStarted={handleWorkflowTaskStarted}
                     onWorkflowTaskSuccess={handleWorkflowTaskSuccess}
                     onWorkflowTaskFailure={handleWorkflowTaskFailure}
                     onGenerationLogSaved={() => {
-                        void (async () => {
-                            const nextCategories = await readStoredCategories();
-                            const nextLogs = await readStoredLogs();
-                            setCategories(nextCategories);
-                            setLogs(nextLogs);
-                            await persistImageHistory(nextLogs, nextCategories);
-                        })();
+                        if (token !== useUserStore.getState().token) return;
+                        void Promise.all([refreshLogs(), refreshCategories()]);
                     }}
                 />
             </Drawer>
@@ -1401,7 +1440,6 @@ const quickQualityOptions = [
 
 function WorkbenchPanel({
     layout,
-    currentLayout,
     prompt,
     references,
     config,
@@ -1423,7 +1461,6 @@ function WorkbenchPanel({
     uploadingCount,
 }: {
     layout: WorkbenchLayout;
-    currentLayout: WorkbenchLayout;
     prompt: string;
     references: ReferenceImage[];
     config: AiConfig;
@@ -1531,7 +1568,7 @@ function WorkbenchPanel({
     return (
         <div className="flex min-h-[420px] flex-col overflow-hidden rounded-lg border border-stone-200 bg-card shadow-sm dark:border-stone-800 lg:min-h-0">
             <div className="shrink-0 p-4 pb-3">
-                <WorkbenchHeader currentLayout={currentLayout} onLayoutChange={onLayoutChange} />
+                <WorkbenchHeader currentLayout={layout} onLayoutChange={onLayoutChange} />
             </div>
             <div className="thin-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-3">
                 <section className="overflow-hidden rounded-lg border border-stone-200 bg-background dark:border-stone-800">
@@ -1757,14 +1794,25 @@ function ResultsPanel({
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision, getImagePreviewRevision);
     const liveImageIds = new Set(results.map((result) => result.image?.id).filter((id): id is string => Boolean(id)));
     const liveLogIds = new Set(results.flatMap(imageResultIdentityKeys));
-    const baseVisibleLogs = logs.filter((log) => !imageLogIdentityKeys(log).some((key) => liveLogIds.has(key)) && !log.images.some((image) => liveImageIds.has(image.id)));
-    const categoryGroups = categories.map((category) => ({ category, logs: baseVisibleLogs.filter((log) => log.categoryIds.includes(category.id)) }));
-    const activeCategory = activeCategoryId ? categories.find((category) => category.id === activeCategoryId) : null;
-    const visibleLogs = resultViewMode === "category" ? (activeCategoryId ? baseVisibleLogs.filter((log) => log.categoryIds.includes(activeCategoryId)) : baseVisibleLogs.filter((log) => !log.categoryIds.length)) : baseVisibleLogs;
-    const totalCount = results.length + (resultViewMode === "category" ? (activeCategoryId ? visibleLogs.length : categories.length + visibleLogs.length) : visibleLogs.length);
+    const index = historyIndex.get(logs);
+    const onlyPendingHidden = index && !liveImageIds.size && index.pending.every((i) => liveLogIds.has(logs[i].id.trim())) &&
+        ![...liveLogIds].some((key) => index.finishedKeys.has(key));
+    const base = !results.length ? logs : onlyPendingHidden ? index.finished :
+        logs.filter((l) => !imageLogIdentityKeys(l).some((key) => liveLogIds.has(key)) && !l.images.some((image) => liveImageIds.has(image.id)));
+    const { categoryGroups, visibleLogs, allVisibleLogsSelected, selectedImages, selected } = useMemo(() => {
+        const grouped = resultViewMode === "category";
+        const categoryGroups = grouped && !activeCategoryId ? categories.map((category) => ({
+            category, logs: base.filter((l) => l.categoryIds.includes(category.id)),
+        })) : [];
+        const visibleLogs = grouped ? base.filter((l) => activeCategoryId ? l.categoryIds.includes(activeCategoryId) : !l.categoryIds.length) : base;
+        const selected = new Set(selectedLogIds);
+        const allVisibleLogsSelected = visibleLogs.length > 0 && visibleLogs.every((l) => selected.has(l.id));
+        const selectedImages = visibleLogs.flatMap((l) => selected.has(l.id) ? l.images.filter((i) => i.dataUrl) : []);
+        return { categoryGroups, visibleLogs, allVisibleLogsSelected, selectedImages, selected };
+    }, [base, categories, resultViewMode, activeCategoryId, selectedLogIds]);
+    const activeCategory = activeCategoryId ? categories.find((c) => c.id === activeCategoryId) : null;
+    const totalCount = results.length + visibleLogs.length + categoryGroups.length;
     const shouldShowGrid = totalCount > 0;
-    const allVisibleLogsSelected = Boolean(visibleLogs.length) && visibleLogs.every((log) => selectedLogIds.includes(log.id));
-    const selectedImages = visibleLogs.flatMap((log) => selectedLogIds.includes(log.id) ? log.images.filter((image) => Boolean(image.dataUrl)) : []);
     const toggleVisibleLogs = () => onSelectedLogIdsChange(allVisibleLogsSelected ? selectedLogIds.filter((id) => !visibleLogs.some((log) => log.id === id)) : Array.from(new Set([...selectedLogIds, ...visibleLogs.map((log) => log.id)])));
     const downloadSelectedImages = async () => {
         if (selectedImages.length === 1) return onDownload(selectedImages[0], 0);
@@ -1878,7 +1926,7 @@ function ResultsPanel({
                             log={log}
                             categories={categories}
                             index={index}
-                            selected={selectedLogIds.includes(log.id)}
+                            selected={selected.has(log.id)}
                             active={activeLogId === log.id}
                             onSelectedChange={(checked) => onSelectedLogIdsChange(checked ? [...selectedLogIds, log.id] : selectedLogIds.filter((id) => id !== log.id))}
                             onDelete={() => onDeleteLog(log)}
@@ -2399,13 +2447,14 @@ function updateResultByLogId(results: GenerationResult[], logId: string, next: P
 }
 
 function mergePendingLogResults(results: GenerationResult[], logs: GenerationLog[]) {
+    const logKeys = logs.map(imageLogIdentityKeys);
     const updatedResults = results.map((result) => {
         const resultKeys = new Set(imageResultIdentityKeys(result));
-        const log = logs.find((item) => imageLogIdentityKeys(item).some((key) => resultKeys.has(key)));
+        const log = logs[logKeys.findIndex((keys) => keys.some((key) => resultKeys.has(key)))];
         return log ? { ...result, id: log.id, taskLogId: log.id, task: log.task, progress: log.task?.progress ?? result.progress, durationMs: log.durationMs || result.durationMs, lastPolledAt: log.lastPolledAt || result.lastPolledAt } : result;
     });
     const existingIds = new Set(updatedResults.flatMap(imageResultIdentityKeys));
-    const pendingResults = logs.filter((log) => !imageLogIdentityKeys(log).some((key) => existingIds.has(key))).map((log) => createResultFromImageLog(log, "pending"));
+    const pendingResults = logs.filter((_, i) => !logKeys[i].some((key) => existingIds.has(key))).map((log) => createResultFromImageLog(log, "pending"));
     return dedupeGenerationResults([...pendingResults, ...updatedResults]).sort((a, b) => b.createdAt - a.createdAt);
 }
 
@@ -2416,7 +2465,12 @@ function stringRecordValue(record: unknown, key: string) {
 }
 
 function uniqueStrings(values: Array<string | undefined>) {
-    return Array.from(new Set(values.map((value) => value?.trim()).filter((value): value is string => Boolean(value))));
+    const keys = new Set<string>();
+    for (const value of values) {
+        const key = value?.trim();
+        if (key) keys.add(key);
+    }
+    return [...keys];
 }
 
 function imageTaskSourceId(task?: CanvasImageTask) {
@@ -2424,6 +2478,7 @@ function imageTaskSourceId(task?: CanvasImageTask) {
 }
 
 function imageTaskIdentityKeys(task?: CanvasImageTask) {
+    if (!task) return [];
     return uniqueStrings([task?.id, imageTaskSourceId(task), stringRecordValue(task, "task_id"), stringRecordValue(task, "taskId"), stringRecordValue(task, "image_id"), stringRecordValue(task, "imageId"), stringRecordValue(task, "result_id"), stringRecordValue(task, "resultId")]);
 }
 
@@ -2431,6 +2486,7 @@ function imageLogIdentityKeys(log: GenerationLog) {
     const taskKeys = (log.task?.image_urls?.length || 0) > 1
         ? []
         : imageTaskIdentityKeys(log.task);
+    if (!log.images.length) return uniqueStrings([log.id, ...taskKeys]);
     return uniqueStrings([
         log.id,
         ...taskKeys,
@@ -2452,14 +2508,14 @@ function generationLogRank(log: GenerationLog) {
 }
 
 function preferGenerationLog(next: GenerationLog, current: GenerationLog) {
-    const nextSourceId = imageTaskSourceId(next.task);
-    const currentSourceId = imageTaskSourceId(current.task);
-    if (current.id && nextSourceId === current.id) return false;
-    if (next.id && currentSourceId === next.id) return true;
     const nextRank = generationLogRank(next);
     const currentRank = generationLogRank(current);
     if (nextRank !== currentRank) return nextRank > currentRank;
-    return next.createdAt >= current.createdAt;
+    const nextSourceId = imageTaskSourceId(next.task);
+    const currentSourceId = imageTaskSourceId(current.task);
+    if (next.id !== current.id && current.id && nextSourceId === current.id) return false;
+    if (next.id !== current.id && next.id && currentSourceId === next.id) return true;
+    return next.createdAt > current.createdAt;
 }
 
 function mergeLogIdentityData(primary: GenerationLog, duplicate: GenerationLog) {
@@ -2476,6 +2532,17 @@ function mergeLogIdentityData(primary: GenerationLog, duplicate: GenerationLog) 
         errorDetails: primary.errorDetails?.length ? primary.errorDetails : duplicate.errorDetails,
         providerWorkflowRef: primary.providerWorkflowRef || duplicate.providerWorkflowRef,
     };
+}
+
+const historyIndex = new WeakMap<GenerationLog[], {
+    finished: GenerationLog[];
+    finishedKeys: Pick<ReadonlyMap<string, number>, "has">;
+    pending: number[];
+}>();
+
+function pendingImageLogs(logs: GenerationLog[]) {
+    const rows = historyIndex.get(logs)?.pending.map((i) => logs[i]) ?? logs;
+    return rows.filter((l) => l.status === "生成中" && l.task && !l.images.length);
 }
 
 function dedupeGenerationLogs(logs: GenerationLog[]) {
@@ -2496,7 +2563,19 @@ function dedupeGenerationLogs(logs: GenerationLog[]) {
         merged[index] = nextLog;
         uniqueStrings([...imageLogIdentityKeys(current), ...imageLogIdentityKeys(log), ...imageLogIdentityKeys(nextLog)]).forEach((key) => byKey.set(key, index));
     });
-    return merged.sort((a, b) => b.createdAt - a.createdAt);
+    merged.sort((a, b) => b.createdAt - a.createdAt);
+    // 合并过的记录可能仍共享标识，只有未发生合并时才能复用索引。
+    if (merged.length === logs.length && merged.every((l) => l.id?.trim() && Number.isFinite(l.createdAt))) {
+        const pending: number[] = [];
+        const finished = merged.filter((l, i) => {
+            if (l.status !== "生成中") return true;
+            pending.push(i);
+            for (const key of imageLogIdentityKeys(l)) byKey.delete(key);
+            return false;
+        });
+        historyIndex.set(merged, { finished, finishedKeys: byKey, pending });
+    }
+    return merged;
 }
 
 function generationResultRank(result: GenerationResult) {
@@ -2687,9 +2766,11 @@ async function readStoredLogs() {
     try {
         const values: GenerationLog[] = [];
         await readyGenerationHistory();
-        const owner = useUserStore.getState().user?.id;
+        const { token, user } = useUserStore.getState();
+        const owner = token ? user?.id : "guest";
+        if (!owner) return [];
         await logStore.iterate<GenerationLog, void>((value) => {
-            if (value.localOwner && value.localOwner !== owner) return;
+            if (value.localOwner !== owner) return;
             values.push(value);
         });
         const logs = await Promise.all(values.map(normalizeLog));
@@ -2703,23 +2784,35 @@ async function readStoredCategories() {
     if (typeof window === "undefined") return [];
     try {
         await readyGenerationHistory();
-        const value = await categoryStore.getItem<GenerationCategory[]>(CATEGORY_STORE_KEY);
+        const { token, user } = useUserStore.getState();
+        const owner = token ? user?.id : "guest";
+        if (!owner) return [];
+        const value = await categoryStore.getItem<GenerationCategory[]>(`${CATEGORY_STORE_KEY}:${owner}`);
         return Array.isArray(value) ? value.filter((item) => item.id && item.name).sort((a, b) => a.createdAt - b.createdAt) : [];
     } catch {
         return [];
     }
 }
 
-async function replaceStoredImageHistory(logs: GenerationLog[], categories: GenerationCategory[], previous: GenerationLog[]) {
+async function replaceStoredImageHistory(logs: GenerationLog[], deleted: Set<string>, previous: GenerationLog[]) {
     if (typeof window === "undefined") return;
-    await Promise.all(logs.map((log) => logStore.setItem(log.id, serializeLog(log))));
+    const { token, user } = useUserStore.getState();
+    const owner = token ? user?.id : "guest";
+    if (!owner) return;
+    const serialized = logs.map((log) => serializeLog({ ...log, localOwner: owner }));
     const keepIds = new Set(logs.map(log => log.id));
-    await Promise.all(previous.filter(log => !keepIds.has(log.id)).map(log => logStore.removeItem(log.id)));
-    await categoryStore.setItem(CATEGORY_STORE_KEY, categories);
-    await deleteUnusedImagePreviews(
-        "image-result:",
-        new Set(logs.flatMap((log) => log.images.map((image) => `image-result:${image.id}`))),
-    );
+    const dropIds = new Set(previous.filter((log) => !keepIds.has(log.id)).map((log) => log.id));
+    const existing = new Map<string, string>();
+    const usedPreviews = new Set(logs.flatMap((log) => log.images.map((image) => `image-result:${image.id}`)));
+    await logStore.iterate<GenerationLog, void>((value, key) => {
+        if (value.localOwner === owner) existing.set(key, JSON.stringify(value));
+        if (!dropIds.has(key)) value.images?.forEach((image) => usedPreviews.add(`image-result:${image.id}`));
+    });
+    await Promise.all([
+        ...serialized.flatMap((log) => deleted.has(log.id) || existing.get(log.id) === JSON.stringify(log) ? [] : [logStore.setItem(log.id, log)]),
+        ...[...dropIds].map((id) => logStore.removeItem(id)),
+    ]);
+    if (useUserStore.getState().token === token) await deleteUnusedImagePreviews("image-result:", usedPreviews);
 }
 
 function withWorkflowLogCategories(logs: GenerationLog[], categories: GenerationCategory[]) {
@@ -2746,6 +2839,7 @@ function withWorkflowLogCategories(logs: GenerationLog[], categories: Generation
         const workflowName = log.workflowName?.trim();
         if (!workflowName) return log;
         const missingCategoryId = log.categoryIds.find((id) => !byId.has(id));
+        if (!missingCategoryId) return log;
         const category = ensureCategory(workflowName, missingCategoryId);
         if (!category || log.categoryIds.includes(category.id)) return log;
         logsChanged = true;
@@ -2777,8 +2871,9 @@ function shouldPreserveLocalImageLogDuringRemoteMerge(log: GenerationLog, remote
 
 async function mergeGenerationLogs(remoteLogs: GenerationLog[], localLogs: GenerationLog[]) {
     const normalizedRemote = await Promise.all(remoteLogs.map(normalizeLog));
-    const normalizedLocal = await Promise.all(localLogs.map(normalizeLog));
     const remoteKeys = new Set(normalizedRemote.flatMap(imageLogIdentityKeys));
+    const candidateLocal = localLogs.filter((log) => { const keys = imageLogIdentityKeys(log); return !keys.length || !keys.some((key) => remoteKeys.has(key)); });
+    const normalizedLocal = candidateLocal.length ? await Promise.all(candidateLocal.map(normalizeLog)) : [];
     const preservedLocal = normalizedLocal.filter((log) => shouldPreserveLocalImageLogDuringRemoteMerge(log, remoteKeys));
     return dedupeGenerationLogs([...normalizedRemote, ...preservedLocal]);
 }
@@ -2847,7 +2942,7 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
 
 function serializeLog(log: GenerationLog): GenerationLog {
     return {
-        ...log, localOwner: log.localOwner ?? useUserStore.getState().user?.id ?? "",
+        ...log, localOwner: log.localOwner || (useUserStore.getState().token ? (useUserStore.getState().user?.id || "") : "guest"),
         references: log.references.map((item) => ({ ...item, dataUrl: persistableImageUrl(item.dataUrl, item.storageKey) })),
         images: log.images.map((image) => ({ ...image, dataUrl: image.storageKey ? "" : image.dataUrl })),
         thumbnails: log.images.map((image) => persistableImageUrl(image.dataUrl, image.storageKey)),
@@ -2974,6 +3069,7 @@ function buildLog({
     const logCreatedAt = createdAt || Date.now();
     return {
         id: id || nanoid(),
+        localOwner: useUserStore.getState().token ? (useUserStore.getState().user?.id || "") : "guest",
         createdAt: logCreatedAt,
         title: prompt.slice(0, 12) || "未命名",
         prompt,
