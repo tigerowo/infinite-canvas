@@ -1,5 +1,7 @@
 import axios from "axios";
 
+export const API_CONNECTION_ERROR = "接口连接失败，请确认后端服务已启动";
+
 export type ApiParams = Record<string, string | string[] | number | number[] | undefined>;
 
 type ApiResponse<T> = {
@@ -64,7 +66,7 @@ async function apiRequest<T>(config: { url: string; method: "GET" | "POST" | "DE
             validateStatus: () => true,
         });
     } catch {
-        throw new Error("接口连接失败，请确认后端服务已启动");
+        throw new Error(API_CONNECTION_ERROR);
     }
 
     const result = response.data;

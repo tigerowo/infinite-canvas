@@ -33,11 +33,10 @@ type CanvasNodeProps = {
     referenceSelectionState?: "target" | "disabled" | "available";
     showPanel: boolean;
     showImageInfo: boolean;
-    mentionReferences?: CanvasResourceReference[];
+    getMentionReferences?: (node: CanvasNodeData) => CanvasResourceReference[];
     now?: number;
     renderPanel?: (node: CanvasNodeData) => ReactNode;
     renderNodeContent?: (node: CanvasNodeData) => ReactNode;
-    batchCount?: number;
     groupChildCount?: number;
     isGroupDropTarget?: boolean;
     batchExpanded?: boolean;
@@ -79,7 +78,7 @@ type NodeContentRendererProps = {
     onResize: CanvasNodeProps["onResize"];
     onContentChange: (nodeId: string, content: string) => void;
     onStopEditing: () => void;
-    mentionReferences: CanvasResourceReference[];
+    getMentionReferences?: CanvasNodeProps["getMentionReferences"];
     onRetry?: (node: CanvasNodeData) => void;
     onConvertDraft?: (node: CanvasNodeData) => Promise<void>;
     isConvertingDraft?: boolean;
@@ -100,11 +99,10 @@ export const CanvasNode = React.memo(function CanvasNode({
     referenceSelectionState,
     showPanel,
     showImageInfo,
-    mentionReferences = [],
+    getMentionReferences,
     now,
     renderPanel,
     renderNodeContent,
-    batchCount = 0,
     groupChildCount = 0,
     isGroupDropTarget = false,
     batchExpanded = false,
@@ -137,7 +135,8 @@ export const CanvasNode = React.memo(function CanvasNode({
     const hasImageContent = isCanvasImageNodeType(data.type) && Boolean(data.metadata?.content);
     const hasVideoContent = data.type === CanvasNodeType.Video && Boolean(data.metadata?.content || (data.metadata?.videoEdit && data.metadata.status !== "loading" && data.metadata.status !== "stopping"));
     const hasAudioContent = data.type === CanvasNodeType.Audio && Boolean(data.metadata?.content);
-    const isBatchRoot = isCanvasImageNodeType(data.type) && Boolean(data.metadata?.isBatchRoot) && batchCount > 1;
+    const batchCount = data.metadata?.isBatchRoot ? data.metadata.batchChildIds?.length ?? 0 : 0;
+    const isBatchRoot = isCanvasImageNodeType(data.type) && batchCount > 1;
     const isBatchChild = isCanvasImageNodeType(data.type) && Boolean(data.metadata?.batchRootId);
     const isActive = isConnectionTarget || isSelected || isFocusRelated;
     const imageBorderColor = isActive ? selectionBlue : isRelated && !isBatchChild ? theme.node.muted : "transparent";
@@ -425,7 +424,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                             batchOpening={batchOpening}
                             batchRecovering={batchRecovering}
                             renderNodeContent={renderNodeContent}
-                            mentionReferences={mentionReferences}
+                            getMentionReferences={getMentionReferences}
                             onResize={onResize}
                             onContentChange={onContentChange}
                             onStopEditing={() => setIsEditingContent(false)}
@@ -580,7 +579,8 @@ function UnknownNodeContent({ theme }: Pick<NodeContentRendererProps, "theme">) 
     );
 }
 
-function TextContent({ node, theme, isEditingContent, textareaRef, mentionReferences, onContentChange, onStopEditing }: NodeContentRendererProps) {
+function TextContent({ node, theme, isEditingContent, textareaRef, getMentionReferences, onContentChange, onStopEditing }: NodeContentRendererProps) {
+    const mentionReferences = React.useMemo(() => isEditingContent && getMentionReferences ? getMentionReferences(node) : [], [getMentionReferences, isEditingContent, node]);
     const fontSize = node.metadata?.fontSize || 14;
     const textStyle = { fontSize: `${fontSize}px`, lineHeight: `${Math.round(fontSize * 1.65)}px`, color: theme.node.text, boxSizing: "border-box" } as React.CSSProperties;
 

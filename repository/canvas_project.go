@@ -10,18 +10,54 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-func ListUserCanvasProjects(userID string) ([]model.CanvasProject, error) {
+// 新增的列在旧行中为 NULL。只补齐尚未处理的画布，保留正文和原时间戳。
+func backfillCanvasSummaries(db *gorm.DB) error {
+	fields := "title = json_extract(project_data, '$.title'), node_count = json_array_length(project_data, '$.nodes'), connection_count = json_array_length(project_data, '$.connections')"
+	switch db.Dialector.Name() {
+	case "mysql":
+		fields = "title = JSON_UNQUOTE(JSON_EXTRACT(project_data, '$.title')), node_count = JSON_LENGTH(project_data, '$.nodes'), connection_count = JSON_LENGTH(project_data, '$.connections')"
+	case "postgres":
+		fields = "title = project_data::json->>'title', node_count = json_array_length(project_data::json->'nodes'), connection_count = json_array_length(project_data::json->'connections')"
+	}
+	return db.Exec("UPDATE canvas_projects SET " + fields + " WHERE deleted_at = '' AND node_count IS NULL").Error
+}
+
+func ListUserCanvasProjects(userID string) ([]model.CanvasProjectSummary, error) {
 	db, err := DB()
 	if err != nil {
 		return nil, err
 	}
 
-	var projects []model.CanvasProject
-	err = db.Where(
-		"user_id = ? AND deleted_at = ''",
-		strings.TrimSpace(userID),
-	).Order("updated_at DESC").Find(&projects).Error
+	var projects []model.CanvasProjectSummary
+	err = db.Model(&model.CanvasProject{}).
+		Select("id", "title", "created_at", "updated_at", "node_count", "connection_count").
+		Where("user_id = ? AND deleted_at = ''", strings.TrimSpace(userID)).
+		Order("updated_at DESC").Find(&projects).Error
 	return projects, err
+}
+
+func GetUserCanvasProject(userID, id, cachedAt string) (model.CanvasProject, error) {
+	var project model.CanvasProject
+	db, err := DB()
+	if err != nil {
+		return project, err
+	}
+	if cachedAt != "" {
+		db = db.Select("id, CASE WHEN updated_at = ? THEN '' ELSE project_data END AS project_data", cachedAt)
+	}
+	err = db.Where("user_id = ? AND id = ? AND deleted_at = ''", userID, id).Find(&project).Error
+	return project, err
+}
+
+func RenameUserCanvasProject(project model.CanvasProject, previous string) (bool, error) {
+	db, err := DB()
+	if err != nil {
+		return false, err
+	}
+	// 读取和改名之间若已有其他保存，不能用旧正文覆盖它。
+	result := db.Model(&project).Where("updated_at = ? AND deleted_at = ''", previous).
+		Select("title", "project_data", "updated_at").UpdateColumns(project)
+	return result.RowsAffected == 1, result.Error
 }
 
 func SaveUserCanvasProject(
@@ -53,7 +89,7 @@ func saveCanvasRow(db *gorm.DB, project *model.CanvasProject, refs map[string]st
 		if media != nil || current.DeletedAt != "" { return nil }
 	case current.UpdatedAt != project.UpdatedAt || current.ProjectData != project.ProjectData:
 		// 已锁定画布并校验版本，保留旧内容用于判断文件引用是否变化。
-		err = db.Model(project).Select("project_data", "updated_at").UpdateColumns(project).Error
+		err = db.Model(project).Select("title", "node_count", "connection_count", "project_data", "updated_at").UpdateColumns(project).Error
 	}
 	if err != nil { return err }
 	if media == nil || !sameCanvasMedia(current, *project) {
@@ -88,7 +124,7 @@ func sameCanvasMedia(a, b model.CanvasProject) bool {
 func SaveUserCanvasProjects(
 	userID string,
 	projects []model.CanvasProject,
-) ([]model.CanvasProject, error) {
+) ([]model.CanvasProjectSummary, error) {
 	err := mediaTx(userID, func(tx *gorm.DB, refs map[string]string) error {
 		for _, project := range projects {
 			project.UserID = userID
@@ -111,31 +147,23 @@ func SoftDeleteUserCanvasProjects(
 	}
 
 	media.Held = nil
-	records := make([]model.CanvasProject, 0, len(ids))
-	for _, id := range ids {
-		records = append(records, model.CanvasProject{
-			UserID:    strings.TrimSpace(userID),
-			ID:        id,
-			CreatedAt: deletedAt,
-			UpdatedAt: deletedAt,
-			DeletedAt: deletedAt,
-		})
-	}
-
+	userID = strings.TrimSpace(userID)
 	return mediaTx(userID, func(tx *gorm.DB, refs map[string]string) error {
-		for _, p := range records { refs["canvas:"+p.UserID+":"+p.ID] = "" }
+		records := make([]model.CanvasProject, len(ids))
+		for i, id := range ids {
+			records[i] = model.CanvasProject{
+				UserID: userID, DeletedAt: deletedAt,
+				CanvasProjectSummary: model.CanvasProjectSummary{ID: id, CreatedAt: deletedAt, UpdatedAt: deletedAt},
+			}
+			refs["canvas:"+userID+":"+id] = ""
+		}
 		if media.Session != "" { refs["undo:"+userID+":"+media.Session] = "" }
 		return tx.Clauses(clause.OnConflict{
-		Columns: []clause.Column{
-			{Name: "user_id"},
-			{Name: "id"},
-		},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"project_data",
-			"updated_at",
-			"deleted_at",
-		}),
-	}).Create(&records).Error
+			Columns: []clause.Column{{Name: "user_id"}, {Name: "id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"title", "node_count", "connection_count", "project_data", "updated_at", "deleted_at",
+			}),
+		}).Create(&records).Error
 	}, &media)
 }
 

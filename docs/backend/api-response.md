@@ -23,6 +23,12 @@ description: 业务接口统一响应结构与前端处理约定
 
 接口连接失败、服务不可达、返回体不是约定 JSON 时，前端按网络或接口异常处理。
 
+## 画布项目
+
+- `GET /api/v1/canvas/projects` 和 `POST /api/v1/canvas/projects/sync` 返回有效项目摘要数组，仅含 `id`、`title`、`createdAt`、`updatedAt`、`nodeCount`、`connectionCount`。同步请求仍提交完整项目。
+- `GET /api/v1/canvas/projects/:id` 返回当前账号下该未删除项目的完整内容。可用 `cachedAt` 提交本地正文的 `updatedAt`，时间一致时返回 `data: null`。项目已删除或无权访问时仍返回错误。
+- `POST /api/v1/canvas/projects/:id/rename` 接收 `title` 和 `updatedAt`，返回改名前的版本时间 `previous`、保存后的 `updatedAt` 和当前 `nodeCount`、`connectionCount`。写入前版本已变化时拒绝覆盖。
+
 ## AutoDL 渠道
 
 - `POST /api/ai/autodl/workflows` 使用上述业务响应结构。请求为 `{ baseUrl, workflowId? }`，不传上游 API Key；不带工作流 ID 返回列表，带 ID 返回详情。元数据包含 `uuid`、`name`、`kind` 和详情的 `input_rules`，不返回上游内部节点映射。

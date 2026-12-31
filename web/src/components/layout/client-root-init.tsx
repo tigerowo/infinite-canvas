@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { App } from "antd";
 
-import { fetchUserConfig } from "@/services/api/user-config";
+import { fetchSessionConfig } from "@/services/api/user-config";
 import { replaceWorkflowChannels } from "@/services/workflow-channel-storage";
 import { STORAGE_SYNC_FAILED_EVENT, defaultUserStorageProvider, defaultUserWebDAVStorageProvider, saveUserStorageProvider, saveUserWebDAVStorageProvider } from "@/services/image-storage";
 import { defaultConfig, useConfigStore, type AiConfig } from "@/stores/use-config-store";
@@ -77,7 +77,7 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
         const accountId = user.id;
         const translationRevision = useChannelTranslationStore.getState().revisions[accountId] || 0;
         let canceled = false;
-		void fetchUserConfig(accountToken)
+		void fetchSessionConfig(accountToken)
 			.then(async (payload) => {
 				if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
 				let workflowsReady = true;

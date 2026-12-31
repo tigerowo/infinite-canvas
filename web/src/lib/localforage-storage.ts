@@ -14,12 +14,14 @@ export const categoryStore = store("image_generation_categories");
 export const previewStore = store("image_previews");
 export const imageFiles = store("image_files");
 export const mediaFiles = store("media_files");
+export const canvasSummaries = store("canvas_summaries");
+export const canvasProjects = store("canvas_projects");
 
 // 两个工作台共用一个库，先完成建表再读取，避免另一个标签页升级时关闭连接。
 let historyReady: Promise<void> | undefined;
 export function readyGenerationHistory() {
-    return historyReady ??= navigator.locks?.request("infinite-canvas:history", async () => {
-        for (const db of [localforage, channelTranslations, imageLogStore, videoLogStore, categoryStore, previewStore, imageFiles, mediaFiles]) await db.ready();
+    return historyReady ??= navigator.locks?.request<void>("infinite-canvas:history", async () => {
+        for (const db of [localforage, channelTranslations, imageLogStore, videoLogStore, categoryStore, previewStore, imageFiles, mediaFiles, canvasSummaries, canvasProjects]) await db.ready();
     });
 }
 

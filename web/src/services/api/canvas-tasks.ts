@@ -1,9 +1,20 @@
-import type { CanvasProject } from "@/app/(user)/canvas/stores/use-canvas-store";
+import type { CanvasProject, CanvasProjectSummary } from "@/app/(user)/canvas/stores/use-canvas-store";
 import { apiGet, apiPost } from "@/services/api/request";
 import { useUserStore } from "@/stores/use-user-store";
 
-export async function listCanvasProjects(token: string) {
-    return apiGet<CanvasProject[]>("/api/v1/canvas/projects", undefined, token);
+const projectsPath = "/api/v1/canvas/projects";
+
+export function listCanvasProjects(token: string) {
+    return apiGet<CanvasProjectSummary[]>(projectsPath, undefined, token);
+}
+
+export function getCanvasProject(token: string, id: string, cachedAt?: string) {
+    return apiGet<CanvasProject | null>(`${projectsPath}/${encodeURIComponent(id)}`, cachedAt ? { cachedAt } : undefined, token);
+}
+
+export function renameCanvasProject(token: string, id: string, title: string, updatedAt: string) {
+    return apiPost<{ previous: string; updatedAt: string; nodeCount: number; connectionCount: number }>(
+        `${projectsPath}/${encodeURIComponent(id)}/rename`, { title, updatedAt }, token);
 }
 
 export async function watchCanvasHistory(token: string, session: string, signal: AbortSignal) {
@@ -19,28 +30,17 @@ export async function watchCanvasHistory(token: string, session: string, signal:
     }
 }
 
-export async function saveCanvasProject(
+export function saveCanvasProject(
     token: string,
     project: CanvasProject,
     history?: { session?: string; held?: string[]; keep?: string[]; removed?: string[] },
 ) {
     type Ack = Pick<CanvasProject, "updatedAt">;
-    return apiPost<Ack | { project: Ack; watch: boolean }>(
-        "/api/v1/canvas/projects",
-        { data: project, ...history, ack: true },
-        token,
-    );
+    return apiPost<Ack | { project: Ack; watch: boolean }>(projectsPath, { data: project, ...history, ack: true }, token);
 }
 
-export async function syncCanvasProjects(
-    token: string,
-    projects: CanvasProject[],
-) {
-    return apiPost<CanvasProject[]>(
-        "/api/v1/canvas/projects/sync",
-        { projects },
-        token,
-    );
+export function syncCanvasProjects(token: string, projects: CanvasProject[]) {
+    return apiPost<CanvasProjectSummary[]>(`${projectsPath}/sync`, { projects }, token);
 }
 
 export async function stopCanvasTask(kind: "image" | "video" | "audio", id: string, workflow: boolean, source: "canvas" | "video-workbench" = "canvas") {
@@ -51,13 +51,7 @@ export async function stopCanvasTask(kind: "image" | "video" | "audio", id: stri
 
 export async function deleteCanvasProjects(ids: string[], keep: string[] = [], session?: string, removed?: string[]) {
     const token = useUserStore.getState().token;
-    const projectIds = Array.from(
-        new Set(ids.map((id) => id.trim()).filter(Boolean)),
-    );
+    const projectIds = [...new Set(ids.map(id => id.trim()).filter(Boolean))];
     if (!token || !projectIds.length) return;
-    return apiPost<{ deleted: boolean }>(
-        "/api/v1/canvas/projects/delete",
-        { ids: projectIds, keep, session, removed },
-        token,
-    );
+    return apiPost<{ deleted: boolean }>(`${projectsPath}/delete`, { ids: projectIds, keep, session, removed }, token);
 }

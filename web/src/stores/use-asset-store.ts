@@ -5,7 +5,7 @@ import { persist, type PersistStorage, type StorageValue } from "zustand/middlew
 
 import { nanoid } from "nanoid";
 import localforage from "localforage";
-import { localForageStorage } from "@/lib/localforage-storage";
+import { canvasSummaries, localForageStorage } from "@/lib/localforage-storage";
 import { cleanupUnusedImages, collectImageStorageKeys, resolveImageUrl, STORAGE_SYNC_FAILED_EVENT, uploadImage } from "@/services/image-storage";
 import { cleanupUnusedMedia, resolveMediaUrl } from "@/services/file-storage";
 import { fetchUserAssetData, syncUserAssetData } from "@/services/api/user-config";
@@ -233,9 +233,18 @@ export const useAssetStore = create<AssetStore>()(
                 const run = async () => {
                     if (useUserStore.getState().token !== ownerToken) return;
                     try {
-                        const { useCanvasStore } = await import("@/app/(user)/canvas/stores/use-canvas-store");
+                        const { useCanvasStore, localCanvasKey } = await import("@/app/(user)/canvas/stores/use-canvas-store");
+                        // 迁移和恢复完成前，旧画布引用的文件还不在 projects 里。
+                        if (!useCanvasStore.getState().hydrated) {
+                            const stop = useCanvasStore.persist.onFinishHydration(() => { stop(); void run(); });
+                            return;
+                        }
                         const { loadLocalAgentSkills, useAgentSkillStore } = await import("@/stores/use-agent-skill-store");
                         const keys = await pendingAssetKeys(ownerToken, !!storageKeys?.size);
+                        // 文件库由各账号共享，保护未登录账号和旧版画布引用的本地文件。
+                        await canvasSummaries.iterate<{ id: string }, void>((entry, key) => {
+                            if (key !== localCanvasKey(entry.id)) collectImageStorageKeys(entry, keys);
+                        });
                         await Promise.all(["image_generation_logs", "video_generation_logs"].map(storeName =>
                             localforage.createInstance({ name: "infinite-canvas", storeName }).iterate(log => {
                                 collectImageStorageKeys(log, keys, storageKeys, undefined, true);

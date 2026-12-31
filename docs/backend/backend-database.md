@@ -360,12 +360,17 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 
 ### canvas_projects
 
-画布项目表。一条画布项目对应一行，完整项目 JSON 保存在 `project_data`，包含节点、连线、聊天会话、画布设置和视口；不拆节点表。
+每个画布项目对应一行。保存时同步写入标题、节点数和连线数。列表和同步响应只查询摘要列，读取单个项目详情时按用户和项目 ID 获取 `project_data`。
+
+启动时完成表结构更新后，仅为 `node_count IS NULL` 且未删除的旧项目从原 JSON 回填标题和数量，保留正文、ID 和时间戳。节点数为 0 的项目也视为已完成。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `user_id` | string | 所属用户，与 `id` 组成主键 |
 | `id` | string | 画布项目 ID |
+| `title` | string | 画布名称 |
+| `node_count` | int | 保存时统计的节点数 |
+| `connection_count` | int | 保存时统计的连线数 |
 | `project_data` | text | 完整 `CanvasProject` JSON |
 | `created_at` | string | 项目创建时间 |
 | `updated_at` | string | 项目更新时间 |

@@ -98,6 +98,9 @@ func DB() (*gorm.DB, error) {
 			&model.ComfyBridge{},
 			&model.ComfyBridgeRequest{},
 		)
+		if dbErr == nil {
+			dbErr = backfillCanvasSummaries(db)
+		}
 	})
 	return db, dbErr
 }
