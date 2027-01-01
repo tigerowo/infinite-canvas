@@ -343,6 +343,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const historyCleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const mediaRevision = useRef(0);
+    const hydrationRunRef = useRef(0);
+    const hydratedFromRef = useRef(new WeakMap<CanvasNodeData[], CanvasNodeData[]>());
     const historyCleanupKeysRef = useRef(new Map<string, string>());
     // 改名可能触发正文重载，只把本机尚未保存的视图变化带到新版本。
     const pendingView = useRef<Partial<Pick<CanvasProject, "viewport" | "sidePanel" | "agentPanel">>>({});
@@ -643,13 +645,21 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 images.map((node) => {
                     const content = node.metadata?.content || "";
                     const storageKey = node.metadata?.storageKey;
+                    if (!content && !storageKey) return;
+                    const previewUrl = storageKey && content.startsWith("blob:") ? (storageKey.startsWith("server:") ? "" : undefined) : content;
+                    if (previewUrl === undefined) return;
                     const source = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${storageKey || content}`;
-                    return ensureImagePreview(`canvas-node:${projectId}:${node.id}`, content, storageKey, source, true);
+                    const key = `canvas-node:${projectId}:${node.id}`;
+                    if (pendingPreviewDownloads.get(key)?.source === source) return;
+                    return ensureImagePreview(key, previewUrl, storageKey, source, true);
                 }),
             );
-            const hydratedNodes = await hydrateCanvasImages(project.nodes);
             if (cancelled) return;
-            const restoredNodes = hydratedNodes.every((node, i) => node === project.nodes[i]) ? project.nodes : hydratedNodes;
+            const initialNodes = project.nodes.map((node) =>
+                node.metadata?.status === NODE_STATUS_LOADING && !canvasRecoverableTaskId(node)
+                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails: "页面刷新后生成已中断，请重新生成。" } } : node,
+            );
+            const restoredNodes = initialNodes.every((node, i) => node === project.nodes[i]) ? project.nodes : initialNodes;
             for (const node of restoredNodes) {
                 const id = node.metadata?.clientTaskId;
                 if (!id) continue;
@@ -695,6 +705,40 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     useEffect(() => {
         if (!projectLoaded) return;
+        const run = ++hydrationRunRef.current;
+        nodesRef.current.forEach((node) => {
+            void hydrateCanvasNode(node).then((patch) => {
+                if (hydrationRunRef.current !== run || !patch) return;
+                const { videoEdit, directorProject, ...main } = patch;
+                const hasMain = Object.keys(main).length > 0;
+                const updates = new Map<CanvasNodeData[], CanvasNodeData[]>();
+                const patchList = (items: CanvasNodeData[]) => {
+                    const cached = updates.get(items);
+                    if (cached) return cached;
+                    const next = items.map((item) => {
+                        if (item.id !== node.id || item.type !== node.type) return item;
+                        const merged: Partial<CanvasNodeMetadata> = {};
+                        if (directorProject && item.metadata?.directorProject === node.metadata?.directorProject) merged.directorProject = directorProject;
+                        if (hasMain && item.metadata?.storageKey === node.metadata?.storageKey && item.metadata?.content === node.metadata?.content) Object.assign(merged, main);
+                        if (videoEdit && item.metadata?.videoEdit?.storageKey === node.metadata?.videoEdit?.storageKey && item.metadata?.videoEdit?.content === node.metadata?.videoEdit?.content) merged.videoEdit = videoEdit;
+                        return Object.keys(merged).length ? { ...item, metadata: { ...item.metadata, ...merged } } : item;
+                    });
+                    const result = next.some((item, i) => item !== items[i]) ? next : items;
+                    updates.set(items, result);
+                    if (result !== items) hydratedFromRef.current.set(result, hydratedFromRef.current.get(items) ?? items);
+                    return result;
+                };
+                for (const entry of [...historyRef.current.past, ...historyRef.current.future, ...(lastHistoryRef.current ? [lastHistoryRef.current] : [])]) entry.nodes = patchList(entry.nodes);
+                nodesRef.current = patchList(nodesRef.current);
+                setNodes(patchList);
+                setChatSessions((sessions) => syncAssistantReferences(sessions, [{ ...node, metadata: { ...node.metadata, ...patch } }], false, node));
+            }).catch(() => {});
+        });
+        return () => { hydrationRunRef.current += 1; };
+    }, [projectId, projectLoaded]);
+
+    useEffect(() => {
+        if (!projectLoaded) return;
         const openFromLink = () => {
             const params = new URLSearchParams(window.location.hash.slice(1));
             if (!params.has("agentUrl") && !params.has("agentToken")) return;
@@ -705,6 +749,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         window.addEventListener("hashchange", openFromLink);
         return () => window.removeEventListener("hashchange", openFromLink);
     }, [projectLoaded, projectId]);
+
+    const historyNodeToken = hydratedFromRef.current.get(nodes) ?? nodes;
 
     useEffect(() => {
         if (!projectLoaded || applyingHistoryRef.current || historyPausedRef.current) return;
@@ -756,7 +802,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 historyCommitTimerRef.current = null;
             }
         };
-    }, [backgroundMode, cleanupCanvasFiles, connections, createHistoryEntry, nodes, projectLoaded, showImageInfo]);
+    }, [backgroundMode, cleanupCanvasFiles, connections, createHistoryEntry, historyNodeToken, projectLoaded, showImageInfo]);
 
     useEffect(() => {
         if (!projectLoaded || historyPausedRef.current) return;
@@ -927,14 +973,28 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const content = node.metadata?.content || "";
             const storageKey = node.metadata?.storageKey;
             if (!content && !storageKey) return;
+            if (!content || (storageKey && content.startsWith("blob:")) || (storageKey?.startsWith("server:") && /[?&]direct=1(?:&|#|$)/.test(content))) {
+                next.set(node.id, previous.get(node.id) ?? "");
+                return;
+            }
             const source = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${storageKey || content}`;
             next.set(node.id, source);
-            if (previous.get(node.id) !== source) void ensureImagePreview(`canvas-node:${projectId}:${node.id}`, content, storageKey, source);
+            if (previous.get(node.id) !== source) {
+                const key = `canvas-node:${projectId}:${node.id}`;
+                const download = { source };
+                pendingPreviewDownloads.set(key, download);
+                void ensureImagePreview(key, content, storageKey, source).finally(() => {
+                    if (pendingPreviewDownloads.get(key) === download) pendingPreviewDownloads.delete(key);
+                });
+            }
         });
 
         const removed = [...previous.keys()].filter((id) => !next.has(id));
         previewSourcesRef.current = next;
-        if (removed.length) void deleteImagePreviews(removed.map((id) => `canvas-node:${projectId}:${id}`));
+        if (removed.length) {
+            removed.forEach((id) => pendingPreviewDownloads.delete(`canvas-node:${projectId}:${id}`));
+            void deleteImagePreviews(removed.map((id) => `canvas-node:${projectId}:${id}`));
+        }
     }, [nodes, projectId]);
 
     useLayoutEffect(() => {
@@ -5795,45 +5855,53 @@ async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {
     return references.every(Boolean) ? (references as ReferenceImage[]) : null;
 }
 
+const pendingPreviewDownloads = new Map<string, { source: string }>();
+
 async function resolveDirectorProject(value: unknown) {
     const project = value as { assets?: { id: string; url?: string; storageKey?: string }[] };
     if (!Array.isArray(project?.assets)) return value;
-    return { ...project, assets: await Promise.all(project.assets.map(async asset => {
-        if (asset.storageKey) return { ...asset, url: await resolveImageUrl(asset.storageKey, asset.url).catch(() => asset.url) };
-        const saved = asset.url && /^data:image\//i.test(asset.url) && await autoSyncImage(asset.url, "director:" + asset.id);
+    const assets = await Promise.all(project.assets.map(async asset => {
+        if (asset.storageKey) {
+            const url = await resolveImageUrl(asset.storageKey, asset.url).catch(() => asset.url);
+            return url === asset.url ? asset : { ...asset, url };
+        }
+        const saved = asset.url && /^data:image\//i.test(asset.url) && await autoSyncImage(asset.url, "director:" + asset.id).catch(() => null);
         return saved ? { ...asset, url: saved.url, storageKey: saved.storageKey } : asset;
-    })) };
+    }));
+    return assets.every((asset, index) => asset === project.assets![index]) ? value : { ...project, assets };
 }
 
-async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
-    return Promise.all(
-        nodes.map(async (node) => {
-            if (node.metadata?.status === "loading" && !canvasRecoverableTaskId(node))
-                node = { ...node, metadata: { ...node.metadata, status: "error", errorDetails: "页面刷新后生成已中断，请重新生成。" } };
-            const content = node.metadata?.content;
-            if (node.type === CanvasNodeType.Director && node.metadata?.directorProject)
-                return { ...node, metadata: { ...node.metadata, directorProject: await resolveDirectorProject(node.metadata.directorProject) } };
-            if (node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) {
-                const { storageKey, videoEdit } = node.metadata || {};
-                const saved = !storageKey && content && /^data:/i.test(content)
-                    ? await uploadMediaFile(content, node.type).catch(() => null) : null;
-                const edit = !videoEdit?.storageKey && videoEdit?.content && /^data:/i.test(videoEdit.content)
-                    ? videoEdit.content === content ? saved : await uploadMediaFile(videoEdit.content, "video").catch(() => null) : null;
-                if (!saved && !edit && !storageKey && !videoEdit?.storageKey) return node;
-                const next = { ...node.metadata };
-                if (saved) Object.assign(next, { content: saved.url, storageKey: saved.storageKey, mimeType: saved.mimeType, bytes: saved.bytes });
-                if (edit) next.videoEdit = { ...videoEdit, content: edit.url, storageKey: edit.storageKey };
-                if (storageKey) next.content = await resolveMediaUrl(storageKey, content);
-                if (videoEdit?.storageKey) next.videoEdit = { ...videoEdit, content: await resolveMediaUrl(videoEdit.storageKey, videoEdit.content) };
-                return { ...node, metadata: next };
-            }
-            if (!isCanvasImageNodeType(node.type) || (!content && !node.metadata?.storageKey)) return node;
-            if (node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveImageUrl(node.metadata.storageKey, content) } };
-            if (!content || !/^data:/i.test(content)) return node;
-            const saved = await uploadImage(content, { localOnly: true }).catch(() => null);
-            return saved ? { ...node, metadata: { ...node.metadata, ...imageMetadata(saved) } } : node;
-        }),
-    );
+async function hydrateCanvasNode(node: CanvasNodeData): Promise<Partial<CanvasNodeMetadata> | null> {
+    const meta = node.metadata;
+    const content = meta?.content;
+    if (node.type === CanvasNodeType.Director && meta?.directorProject) {
+        const directorProject = await resolveDirectorProject(meta.directorProject).catch(() => meta.directorProject);
+        return directorProject === meta.directorProject ? null : { directorProject };
+    }
+    if (node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) {
+        const { storageKey, videoEdit } = meta || {};
+        const saved = !storageKey && content && /^data:/i.test(content) ? await uploadMediaFile(content, node.type).catch(() => null) : null;
+        const edit = !videoEdit?.storageKey && videoEdit?.content && /^data:/i.test(videoEdit.content)
+            ? videoEdit.content === content ? saved : await uploadMediaFile(videoEdit.content, "video").catch(() => null) : null;
+        const nextContent = saved ? saved.url : storageKey ? await resolveMediaUrl(storageKey, content).catch(() => content) : content;
+        const nextEditContent = edit ? edit.url : videoEdit?.storageKey ? await resolveMediaUrl(videoEdit.storageKey, videoEdit.content).catch(() => videoEdit.content) : videoEdit?.content;
+        const patch: Partial<CanvasNodeMetadata> = {};
+        if (saved) Object.assign(patch, { content: saved.url, storageKey: saved.storageKey, mimeType: saved.mimeType, bytes: saved.bytes });
+        else if (nextContent !== content) patch.content = nextContent;
+        if (edit) patch.videoEdit = { ...videoEdit, content: edit.url, storageKey: edit.storageKey };
+        else if (videoEdit && nextEditContent !== videoEdit.content) patch.videoEdit = { ...videoEdit, content: nextEditContent };
+        return Object.keys(patch).length ? patch : null;
+    }
+    if (!isCanvasImageNodeType(node.type) || (!content && !meta?.storageKey)) return null;
+    if (meta?.storageKey) {
+        const resolved = await resolveImageUrl(meta.storageKey, content).catch(() => content);
+        return resolved === content ? null : { content: resolved };
+    }
+    if (!content || !/^data:/i.test(content)) return null;
+    const saved = await uploadImage(content, { localOnly: true }).catch(() => null);
+    if (!saved) return null;
+    const { status, ...rest } = imageMetadata(saved);
+    return meta?.status ? rest : { ...rest, status };
 }
 
 function syncAssistantReferences(sessions: CanvasAssistantSession[], nodes: CanvasNodeData[], restoreInterrupted = false, previousNode?: CanvasNodeData) {
@@ -5853,7 +5921,8 @@ function syncAssistantReferences(sessions: CanvasAssistantSession[], nodes: Canv
                 activity: interrupted ? undefined : message.activity,
                 references: message.references?.map((reference) => {
                     const node = nodeById.get(reference.id);
-                    const content = node && (!previousNode || (reference.dataUrl === previousNode.metadata?.content && reference.storageKey === previousNode.metadata?.storageKey)) && assistantReferenceContentFromNode(node);
+                    const previousUrl = previousNode ? (isCanvasImageNodeType(previousNode.type) ? reference.dataUrl : reference.url) : undefined;
+                    const content = node && (!previousNode || (previousUrl === previousNode.metadata?.content && reference.storageKey === previousNode.metadata?.storageKey)) && assistantReferenceContentFromNode(node);
                     if (!content || Object.entries(content).every(([key, value]) => reference[key as keyof typeof reference] === value)) return reference;
                     changed = true;
                     return { ...reference, ...content };
