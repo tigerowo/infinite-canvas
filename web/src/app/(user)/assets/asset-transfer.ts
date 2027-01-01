@@ -23,14 +23,18 @@ type AssetExportItem = {
 export async function exportAssets(assets: Asset[]) {
     const files: AssetExportItem[] = [];
     const zipFiles: { name: string; data: BlobPart }[] = [];
+    const missingIds = new Set<string>();
 
     await Promise.all(
-        assets.flatMap(a => a.coverStorageKey ? [a, { kind: "image" as const, data: { storageKey: a.coverStorageKey, mimeType: "image/*" } }] : [a]).map(async asset => {
+        assets.flatMap(a => a.coverStorageKey ? [a, { id: a.id, kind: "image" as const, data: { storageKey: a.coverStorageKey, mimeType: "image/*" } }] : [a]).map(async asset => {
             if (asset.kind !== "image" && asset.kind !== "video" && asset.kind !== "audio") return;
             const storageKey = asset.data.storageKey;
             if (!storageKey) return;
             const blob = asset.kind === "image" ? await getImageBlob(storageKey) : await getMediaBlob(storageKey);
-            if (!blob) return;
+            if (!blob) {
+                if (!storageKey.startsWith("server:")) missingIds.add(asset.id);
+                return;
+            }
             const path = `files/${safeFileName(storageKey)}.${fileExtension(blob.type, asset.kind)}`;
             files.push({ storageKey, path, mimeType: blob.type || asset.data.mimeType, bytes: blob.size });
             zipFiles.push({ name: path, data: blob });
@@ -40,6 +44,7 @@ export async function exportAssets(assets: Asset[]) {
     const data: AssetExportFile = { app: "infinite-canvas", version: 1, exportedAt: new Date().toISOString(), assets, files };
     const zip = await createZip([{ name: "assets.json", data: JSON.stringify(data, null, 2) }, ...zipFiles]);
     saveAs(zip, "我的素材.zip");
+    return { missingCount: missingIds.size };
 }
 
 export async function readAssetPackage(file: File) {
@@ -55,7 +60,16 @@ export async function readAssetPackage(file: File) {
             await (item.storageKey.startsWith("image:") || item.mimeType.startsWith("image/") ? setImageBlob : setMediaBlob)(item.storageKey, typedBlob);
         }),
     );
-    return Promise.all(data.assets.map((a) => a.coverStorageKey ? resolveStoredAsset(a).catch(() => a) : a));
+    let missingCount = 0;
+    const assets = await Promise.all(
+        data.assets.map(async (a) => {
+            const missingMain = a.kind !== "text" && a.data.storageKey && !a.data.storageKey.startsWith("server:") && !(await (a.kind === "image" ? getImageBlob : getMediaBlob)(a.data.storageKey));
+            const missingCover = a.coverStorageKey && !a.coverStorageKey.startsWith("server:") && !(await getImageBlob(a.coverStorageKey));
+            if (missingMain || missingCover) missingCount += 1;
+            return a.coverStorageKey || (a.kind !== "text" && a.data.storageKey) ? resolveStoredAsset(a).catch(() => a) : a;
+        }),
+    );
+    return { assets, missingCount };
 }
 
 function safeFileName(value: string) {

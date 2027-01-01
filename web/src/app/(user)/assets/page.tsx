@@ -88,13 +88,14 @@ export default function AssetsPage() {
             message.warning("暂无素材可导出");
             return;
         }
-        await exportAssets(validAssets);
+        const { missingCount } = await exportAssets(validAssets);
+        if (missingCount) message.warning(`已导出素材，但有 ${missingCount} 个素材缺少本地原件`);
     };
 
     const importAssetZip = async (file?: File) => {
         if (!file) return;
         try {
-            const importedAssets = await readAssetPackage(file);
+            const { assets: importedAssets, missingCount } = await readAssetPackage(file);
             importedAssets.forEach((asset) => {
                 const payload = { ...asset } as Record<string, unknown>;
                 delete payload.id;
@@ -102,7 +103,8 @@ export default function AssetsPage() {
                 delete payload.updatedAt;
                 addAsset(payload as Parameters<typeof addAsset>[0]);
             });
-            message.success(`已导入 ${importedAssets.length} 个素材`);
+            if (missingCount) message.warning(`已导入 ${importedAssets.length} 个素材，其中 ${missingCount} 个缺少本地原件`);
+            else message.success(`已导入 ${importedAssets.length} 个素材`);
         } catch {
             message.error("导入失败，请选择有效的素材压缩包");
         } finally {

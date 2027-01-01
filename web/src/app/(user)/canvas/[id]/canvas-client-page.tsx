@@ -2843,7 +2843,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 const imageUrl = stored?.url || (inline ? await resolveImageUrl(key) : content);
                 if (!imageUrl) return message.error("图片加入素材失败");
                 const storageKey = stored?.storageKey || key;
-                const dataUrl = storageKey && !imageUrl.startsWith("blob:") ? "" : imageUrl;
+                const dataUrl = storageKey && /^data:/i.test(imageUrl) ? "" : imageUrl;
                 addAsset({
                     kind: "image",
                     title: node.metadata?.prompt?.slice(0, 24) || "画布图片",

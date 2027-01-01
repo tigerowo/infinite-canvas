@@ -80,12 +80,15 @@ export async function resolveStoredAsset(asset: Asset, localOnly = false): Promi
     if (asset.kind === "video" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
     if (asset.kind === "audio" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
     if (asset.kind !== "image") return asset;
-    if (asset.data.storageKey)
+    if (asset.data.storageKey) {
+        const dataUrl = await resolveImageUrl(asset.data.storageKey, asset.data.dataUrl);
+        const directCover = asset.data.storageKey.startsWith("server:") && /[?&]direct=1(?:&|#|$)/.test(asset.coverUrl) && (asset.coverUrl === asset.data.dataUrl || asset.coverUrl.startsWith(`/api/files/${encodeURIComponent(asset.data.storageKey.slice(7))}/content`));
         return {
             ...asset,
-            coverUrl: !asset.coverStorageKey && asset.coverUrl.startsWith("blob:") ? await resolveImageUrl(asset.data.storageKey, asset.coverUrl) : asset.coverUrl,
-            data: { ...asset.data, dataUrl: await resolveImageUrl(asset.data.storageKey, asset.data.dataUrl) },
+            coverUrl: !asset.coverStorageKey && (asset.coverUrl.startsWith("blob:") || directCover) ? dataUrl : asset.coverUrl,
+            data: { ...asset.data, dataUrl },
         };
+    }
     if (!/^data:/i.test(asset.data.dataUrl)) return asset;
     const image = await uploadImage(asset.data.dataUrl, { localOnly });
     return { ...asset, coverUrl: !asset.coverStorageKey && asset.coverUrl === asset.data.dataUrl ? image.url : asset.coverUrl, data: { ...asset.data, dataUrl: image.url, storageKey: image.storageKey, bytes: image.bytes, mimeType: image.mimeType } };
@@ -148,7 +151,7 @@ export const useAssetStore = create<AssetStore>()(
                     const remote = await fetchUserAssetData<AssetSnapshot>(token);
                     const remoteAssets = await Promise.all(
                         (Array.isArray(remote?.assets) ? remote.assets : []).map((asset) =>
-                            asset.coverStorageKey || (asset.kind !== "text" && asset.data.storageKey && !asset.data.storageKey.startsWith("server:")) ? resolveStoredAsset(asset).catch(() => asset) : asset,
+                            asset.coverStorageKey || (asset.kind !== "text" && asset.data.storageKey) ? resolveStoredAsset(asset).catch(() => asset) : asset,
                         ),
                     );
                     if (token !== useUserStore.getState().token || token !== activeAssetSyncToken) return;

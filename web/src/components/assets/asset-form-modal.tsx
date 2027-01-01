@@ -41,12 +41,30 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
     const [formKind, setFormKind] = useState<AssetKind>("text");
     const [imageDraft, setImageDraft] = useState<ImageDraft>(null);
     const [mediaDraft, setMediaDraft] = useState<MediaDraft>(null);
+    const [busy, setBusy] = useState(false);
+    const busyRef = useRef(false);
+    const opTokenRef = useRef(0);
     const coverUrl = Form.useWatch("coverUrl", form) || "";
     const title = Form.useWatch("title", form) || "";
     const tags = Form.useWatch("tags", form) || [];
     const content = Form.useWatch("content", form) || "";
+    const matchImage = (v: string) => (imageDraft && v === imageDraft.dataUrl ? imageDraft : asset?.kind === "image" && v === asset.data.dataUrl ? asset.data : null);
+    const matchMedia = (v: string, kind: AssetKind) => (mediaDraft && v === mediaDraft.url ? mediaDraft : (asset?.kind === "video" || asset?.kind === "audio") && asset.kind === kind && v === asset.data.url ? asset.data : null);
+    const runBusy = async (task: (isCurrent: () => boolean) => Promise<void>, fallbackError: string) => {
+        if (busyRef.current) return;
+        const token = ++opTokenRef.current;
+        const isCurrent = () => token === opTokenRef.current;
+        busyRef.current = true;
+        setBusy(true);
+        try { await task(isCurrent); }
+        catch (error) { if (isCurrent() && !(error && typeof error === "object" && "errorFields" in error)) message.error(error instanceof Error ? error.message : fallbackError); }
+        finally { if (isCurrent()) { busyRef.current = false; setBusy(false); } }
+    };
 
     useLayoutEffect(() => {
+        opTokenRef.current += 1;
+        busyRef.current = false;
+        setBusy(false);
         if (!open) return;
         setFormKind(asset?.kind || "text");
         setImageDraft(asset?.kind === "image" ? asset.data : null);
@@ -54,7 +72,7 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
         form.setFieldsValue(asset ? {
             kind: asset.kind,
             title: asset.title,
-            coverUrl: asset.coverUrl,
+            coverUrl: asset.kind === "image" && !asset.coverStorageKey && asset.coverUrl === asset.data.dataUrl ? "" : asset.coverUrl,
             tags: asset.tags || [],
             category: asset.category,
             source: asset.source,
@@ -62,20 +80,24 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
         } : { kind: "text", title: "", coverUrl: "", tags: [], category: "", source: "手动添加", content: "" });
     }, [asset, form, open]);
 
-    const saveAsset = async () => {
+    const saveAsset = () => runBusy(async (isCurrent) => {
         const values = await form.validateFields();
         const content = values.content?.trim() || "";
-        if (values.kind !== "text" && !content && !(values.kind === "image" ? imageDraft : mediaDraft)) {
+        const matchedImageDraft = matchImage(content);
+        const matchedMediaDraft = matchMedia(content, values.kind);
+        if (values.kind !== "text" && !content && !(values.kind === "image" ? matchedImageDraft : matchedMediaDraft)) {
             const label = { image: "图片", video: "视频", audio: "音频" }[values.kind];
-            return message.error(`请选择${label}文件或填写${label} URL`);
+            message.error(`请选择${label}文件或填写${label} URL`);
+            return;
         }
         const url = values.coverUrl?.trim() || "";
         const cover = /^data:[^,]+;base64,/i.test(url) ? await autoSyncImage(url, nanoid()).catch(() => null) : undefined;
-        if (cover === null) return message.error("封面保存失败，请重试");
+        if (!isCurrent()) return;
+        if (cover === null) { message.error("封面保存失败，请重试"); return; }
         const base = {
             title: values.title.trim(),
-            coverUrl: cover?.url || url || (values.kind === "image" && imageDraft ? imageDraft.dataUrl : ""),
-            coverStorageKey: cover?.storageKey || (url === asset?.coverUrl ? asset?.coverStorageKey : undefined),
+            coverUrl: cover?.url || url,
+            coverStorageKey: cover?.storageKey || (url && url === asset?.coverUrl ? asset?.coverStorageKey : undefined),
             tags: values.tags || [],
             category: values.category?.trim(),
             source: values.source?.trim(),
@@ -86,8 +108,8 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
             const nextAsset = { ...base, kind: "text" as const, data: { content } };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         } else if (values.kind === "image") {
-            let data = imageDraft || { dataUrl: content, width: 0, height: 0, bytes: 0, mimeType: "image/*" };
-            if (!imageDraft) {
+            let data = matchedImageDraft || { dataUrl: content, width: 0, height: 0, bytes: 0, mimeType: "image/*" };
+            if (!matchedImageDraft) {
                 try {
                     const blob = await (await fetch(content)).blob();
                     const bitmap = await createImageBitmap(blob);
@@ -95,55 +117,56 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
                     bitmap.close();
                 } catch {}
             }
+            if (!isCurrent()) return;
             const nextAsset = { ...base, coverUrl: base.coverUrl || data.dataUrl, kind: "image" as const, data };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         } else if (values.kind === "video") {
-            const data = (mediaDraft as VideoAsset["data"] | null) || { url: content, width: 0, height: 0, bytes: 0, mimeType: "video/mp4" };
+            const data = (matchedMediaDraft as VideoAsset["data"] | null) || { url: content, width: 0, height: 0, bytes: 0, mimeType: "video/mp4" };
             const nextAsset = { ...base, kind: "video" as const, data };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         } else {
-            const data = (mediaDraft as AudioAsset["data"] | null) || { url: content, mimeType: "audio/mpeg" };
+            const data = (matchedMediaDraft as AudioAsset["data"] | null) || { url: content, mimeType: "audio/mpeg" };
             const nextAsset = { ...base, kind: "audio" as const, data };
             asset ? updateAsset(asset.id, nextAsset) : addAsset(nextAsset);
         }
 
         message.success(asset ? "素材已更新" : "素材已保存");
         onClose();
-    };
+    }, "素材保存失败");
 
-    const readCoverFile = async (file?: File) => {
-        if (!file) return;
+    const readCoverFile = (file?: File) => !file ? undefined : runBusy(async (isCurrent) => {
         const dataUrl = await readFileAsDataUrl(file);
-        form.setFieldValue("coverUrl", dataUrl);
-    };
+        if (isCurrent()) form.setFieldValue("coverUrl", dataUrl);
+    }, "封面读取失败");
 
-    const readImageFile = async (file?: File) => {
-        if (!file || !file.type.startsWith("image/")) return;
+    const readImageFile = (file?: File) => !file || !file.type.startsWith("image/") ? undefined : runBusy(async (isCurrent) => {
         const image = await uploadImage(file);
+        if (!isCurrent()) return;
         const draft = { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType };
         setImageDraft(draft);
         form.setFieldValue("content", draft.dataUrl);
-        if (!form.getFieldValue("coverUrl")) form.setFieldValue("coverUrl", draft.dataUrl);
         if (!form.getFieldValue("title")) form.setFieldValue("title", file.name);
-    };
+    }, "图片上传失败");
 
-    const readMediaFile = async (file?: File) => {
-        if (!file) return;
-        if (formKind === "video" && !file.type.startsWith("video/")) return;
-        if (formKind === "audio" && !file.type.startsWith("audio/") && !/\.(mp3|wav)$/i.test(file.name)) return;
+    const readMediaFile = (file?: File) => !file || (formKind === "video" && !file.type.startsWith("video/")) || (formKind === "audio" && !file.type.startsWith("audio/") && !/\.(mp3|wav)$/i.test(file.name)) ? undefined : runBusy(async (isCurrent) => {
         const media = await uploadAssetMediaFile(file, formKind === "audio" ? "asset-audio" : "asset-video");
+        if (!isCurrent()) return;
         const draft = formKind === "audio" ? { url: media.url, storageKey: media.storageKey, bytes: media.bytes, mimeType: media.mimeType } : { url: media.url, storageKey: media.storageKey, width: media.width || 0, height: media.height || 0, bytes: media.bytes, mimeType: media.mimeType };
         setMediaDraft(draft);
         form.setFieldValue("content", media.url);
         if (!form.getFieldValue("title")) form.setFieldValue("title", file.name);
-    };
+    }, "媒体上传失败");
+
+    const displayedImageDraft = formKind === "image" ? matchImage(content.trim()) : null;
+    const displayedMediaDraft = formKind === "video" || formKind === "audio" ? matchMedia(content.trim(), formKind) : null;
 
     return (
-            <Modal title={asset ? "编辑素材" : "新增素材"} open={open} width={980} onCancel={onClose} onOk={() => void saveAsset()} okText="保存" cancelText="取消" destroyOnHidden>
+            <Modal title={asset ? "编辑素材" : "新增素材"} open={open} width={980} onCancel={onClose} onOk={() => void saveAsset()} okText="保存" cancelText="取消" okButtonProps={{ loading: busy }} destroyOnHidden>
                 <div className="grid gap-6 pt-1 lg:grid-cols-[minmax(0,1fr)_320px]">
-                    <Form form={form} layout="vertical" requiredMark={false} initialValues={{ kind: "text", tags: [] }}>
+                    <Form form={form} disabled={busy} layout="vertical" requiredMark={false} initialValues={{ kind: "text", tags: [] }}>
                         <Form.Item name="kind" label="类型">
                             <Select
+                                disabled={false}
                                 options={[
                                     { label: "文本", value: "text" },
                                     { label: "图片", value: "image" },
@@ -151,6 +174,9 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
                                     { label: "音频", value: "audio" },
                                 ]}
                                 onChange={(value) => {
+                                    opTokenRef.current += 1;
+                                    busyRef.current = false;
+                                    setBusy(false);
                                     setFormKind(value);
                                     setImageDraft(null);
                                     setMediaDraft(null);
@@ -187,22 +213,24 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
                                 <Input.TextArea rows={8} placeholder="保存提示词、说明文案、参考描述等文本素材" />
                             </Form.Item>
                         ) : (
-                            <Form.Item name="content" label={formKind === "image" ? "图片内容" : formKind === "video" ? "视频内容" : "音频内容"} required>
+                            <Form.Item label={formKind === "image" ? "图片内容" : formKind === "video" ? "视频内容" : "音频内容"} required>
                                 <div className="rounded-lg border border-dashed border-stone-300 p-4 dark:border-stone-700">
                                     <Space.Compact className="w-full">
-                                        <Input placeholder={formKind === "image" ? "填写图片 URL，或选择本地图片文件" : formKind === "video" ? "填写视频 URL，或选择本地视频文件" : "填写音频 URL，或选择本地音频文件"} />
+                                        <Form.Item name="content" noStyle>
+                                            <Input placeholder={formKind === "image" ? "填写图片 URL，或选择本地图片文件" : formKind === "video" ? "填写视频 URL，或选择本地视频文件" : "填写音频 URL，或选择本地音频文件"} />
+                                        </Form.Item>
                                         <Button icon={<Upload className="size-4" />} onClick={() => (formKind === "image" ? imageInputRef.current?.click() : mediaInputRef.current?.click())}>
                                             上传
                                         </Button>
                                     </Space.Compact>
                                     <div className="mt-2">
-                                        {formKind === "image" && imageDraft ? (
+                                        {displayedImageDraft ? (
                                             <Typography.Text type="secondary" className="text-xs">
-                                                {imageDraft.width}x{imageDraft.height} · {formatBytes(imageDraft.bytes)}
+                                                {displayedImageDraft.width}x{displayedImageDraft.height} · {formatBytes(displayedImageDraft.bytes)}
                                             </Typography.Text>
-                                        ) : (formKind === "video" || formKind === "audio") && mediaDraft ? (
+                                        ) : displayedMediaDraft ? (
                                             <Typography.Text type="secondary" className="text-xs">
-                                                {"width" in mediaDraft ? `${mediaDraft.width}x${mediaDraft.height} · ` : ""}{typeof mediaDraft.bytes === "number" ? formatBytes(mediaDraft.bytes) : ""} · {mediaDraft.mimeType}
+                                                {"width" in displayedMediaDraft ? `${displayedMediaDraft.width}x${displayedMediaDraft.height} · ` : ""}{typeof displayedMediaDraft.bytes === "number" ? formatBytes(displayedMediaDraft.bytes) : ""} · {displayedMediaDraft.mimeType}
                                             </Typography.Text>
                                         ) : (
                                             <Typography.Text type="secondary" className="text-xs">
@@ -217,12 +245,12 @@ export function AssetFormModal({ open, asset = null, onClose }: AssetFormModalPr
                     <div className="rounded-xl border border-stone-200 bg-stone-50 p-4 dark:border-stone-800 dark:bg-stone-950">
                         <Typography.Text strong>预览</Typography.Text>
                         <div className="mt-3 overflow-hidden rounded-lg border border-stone-200 bg-background dark:border-stone-800">
-                            {coverUrl || imageDraft?.dataUrl ? (
-                                <img src={coverUrl || imageDraft?.dataUrl} alt="" className="aspect-[4/3] w-full object-cover" />
-                            ) : formKind === "video" && (mediaDraft?.url || content) ? (
-                                <video src={mediaDraft?.url || content} className="aspect-[4/3] w-full bg-black object-contain" controls />
-                            ) : formKind === "audio" && (mediaDraft?.url || content) ? (
-                                <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 p-5 dark:bg-stone-900"><audio src={mediaDraft?.url || content} controls className="w-full" /></div>
+                            {coverUrl.trim() || (formKind === "image" && content.trim()) ? (
+                                <img src={coverUrl.trim() || content.trim()} alt="" className="aspect-[4/3] w-full object-cover" />
+                            ) : formKind === "video" && content.trim() ? (
+                                <video src={content.trim()} className="aspect-[4/3] w-full bg-black object-contain" controls />
+                            ) : formKind === "audio" && content.trim() ? (
+                                <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 p-5 dark:bg-stone-900"><audio src={content.trim()} controls className="w-full" /></div>
                             ) : (
                                 <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 p-5 text-center text-sm text-stone-500 dark:bg-stone-900">{content || "暂无封面"}</div>
                             )}

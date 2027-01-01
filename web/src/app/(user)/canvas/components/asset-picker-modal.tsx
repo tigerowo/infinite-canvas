@@ -237,6 +237,7 @@ function MyAssetsTab({ onInsert }: { onInsert: (payload: InsertAssetPayload) => 
     const [saving, setSaving] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const anonymousInputRef = useRef<HTMLInputElement>(null);
+    const uploadTokenRef = useRef(0);
     const [selectedFile, setSelectedFile] = useState<File | null>(null);
 
     const categories = useMemo(() => Array.from(new Set(assets.flatMap((asset) => asset.category ? [asset.category] : []))), [assets]);
@@ -278,6 +279,8 @@ function MyAssetsTab({ onInsert }: { onInsert: (payload: InsertAssetPayload) => 
     };
 
     const resetCreateForm = () => {
+        uploadTokenRef.current += 1;
+        setSaving(false);
         setCreateTitle("");
         setCreateText("");
         setCreateUrl("");
@@ -426,7 +429,7 @@ function MyAssetsTab({ onInsert }: { onInsert: (payload: InsertAssetPayload) => 
                             { value: "video" as const, label: "视频" },
                             { value: "audio" as const, label: "音频" },
                         ].map((item) => (
-                            <Tag.CheckableTag key={item.value} checked={createKind === item.value} className={cn("prompt-filter-tag", createKind === item.value && "is-active")} onChange={() => setCreateKind(item.value)}>
+                            <Tag.CheckableTag key={item.value} checked={createKind === item.value} className={cn("prompt-filter-tag", createKind === item.value && "is-active")} onChange={() => { if (saving || createKind === item.value) return; setCreateKind(item.value); setSelectedFile(null); setCreateUrl(""); if (fileInputRef.current) fileInputRef.current.value = ""; }}>
                                 {item.label}
                             </Tag.CheckableTag>
                         ))}
@@ -436,26 +439,29 @@ function MyAssetsTab({ onInsert }: { onInsert: (payload: InsertAssetPayload) => 
                         <Input.TextArea value={createText} autoSize={{ minRows: 5, maxRows: 10 }} placeholder="文本内容" onChange={(event) => setCreateText(event.target.value)} />
                     ) : (
                         <div className="space-y-2">
-                            <input ref={fileInputRef} type="file" accept={createKind === "image" ? "image/*" : createKind === "video" ? "video/*" : "audio/mpeg,audio/wav,audio/x-wav,.mp3,.wav"} className="hidden" onChange={(event) => setSelectedFile(event.target.files?.[0] || null)} />
+                            <input ref={fileInputRef} type="file" disabled={saving} accept={createKind === "image" ? "image/*" : createKind === "video" ? "video/*" : "audio/mpeg,audio/wav,audio/x-wav,.mp3,.wav"} className="hidden" onChange={(event) => { const file = event.target.files?.[0] || null; setSelectedFile(file); if (file) setCreateUrl(""); }} />
                             <input ref={anonymousInputRef} type="file" accept={`${createKind}/*`} className="hidden" onChange={async (event) => {
                                 const file = event.target.files?.[0];
                                 event.target.value = "";
-                                if (!file) return;
+                                if (!file || saving) return;
+                                const token = ++uploadTokenRef.current;
                                 setSaving(true);
                                 try {
-                                    setCreateUrl(await uploadAnonymousTemporaryFile(file));
+                                    const url = await uploadAnonymousTemporaryFile(file);
+                                    if (token !== uploadTokenRef.current) return;
+                                    setCreateUrl(url);
                                     message.success("匿名上传成功，文件将在 7 天后自动删除");
                                     setSelectedFile(null);
                                     if (fileInputRef.current) fileInputRef.current.value = "";
                                 } catch (error) {
-                                    message.error((error as Error).message);
+                                    if (token === uploadTokenRef.current) message.error((error as Error).message);
                                 } finally {
-                                    setSaving(false);
+                                    if (token === uploadTokenRef.current) setSaving(false);
                                 }
                             }} />
-                            <Input value={createUrl} placeholder={createKind === "image" ? "图片 URL" : createKind === "video" ? "视频 URL" : "音频 URL"} onChange={(event) => setCreateUrl(event.target.value)} />
+                            <Input value={createUrl} disabled={saving} placeholder={createKind === "image" ? "图片 URL" : createKind === "video" ? "视频 URL" : "音频 URL"} onChange={(event) => { setCreateUrl(event.target.value); if (selectedFile) { setSelectedFile(null); if (fileInputRef.current) fileInputRef.current.value = ""; } }} />
                             <div className="grid grid-cols-2">
-                                <Button className="!h-8 !min-w-0 !w-full !overflow-hidden !rounded-r-none" icon={<ImagePlus className="size-4" />} onClick={() => fileInputRef.current?.click()}>
+                                <Button className="!h-8 !min-w-0 !w-full !overflow-hidden !rounded-r-none" disabled={saving} icon={<ImagePlus className="size-4" />} onClick={() => fileInputRef.current?.click()}>
                                     <span className="min-w-0 truncate">
                                         {selectedFile ? selectedFile.name : createKind === "image" ? "选择图片" : createKind === "video" ? "选择视频" : "选择音频"}
                                     </span>
