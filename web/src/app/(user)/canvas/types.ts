@@ -48,6 +48,7 @@ export type CanvasNodeMetadata = {
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
     retryWithCurrentImageInputs?: boolean;
+    maskEditReference?: string;
     model?: string;
     workflowRef?: import("@/lib/workflow-channel").WorkflowRef;
     channelId?: string;

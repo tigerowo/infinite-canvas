@@ -1742,6 +1742,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 restoredNodes = applyCanvasAudioTaskUpdate(restoredNodes, node.id, run.task as CanvasAudioTask, startedAt, id);
             } else if (isCanvasImageNodeType(node.type)) {
                 const task = run.task as CanvasImageTask;
+                if (node.metadata.maskEditReference) historyCleanupKeysRef.current.set(node.metadata.maskEditReference, node.metadata.maskEditReference);
                 restoredNodes = applyCanvasImageTaskUpdate(restoredNodes, node.id, task, startedAt, size, id);
                 restoredConnections = applyCanvasImageTaskConnections(restoredConnections, node.id, task, node.metadata.batchRootId);
                 const root = restoredNodes.find((item) => item.id === node.metadata?.batchRootId);
@@ -3024,7 +3025,21 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const prompt = `${IMAGE_MASK_EDIT_PROMPT_PREFIX}${userPrompt}`;
             const childId = nanoid();
             const clientTaskId = `client_image_task_${nanoid()}`;
-            const markedReference = { id: `${node.id}-marked`, name: `image-${node.id}-marked.png`, type: "image/png", dataUrl: payload.markedDataUrl };
+            const token = useUserStore.getState().token;
+            setMaskEditNodeId(null);
+            const markedImage = await uploadImage(payload.markedDataUrl, { token })
+                .catch(() => (useUserStore.getState().token === token ? uploadImage(payload.markedDataUrl, { localOnly: true }).catch(() => null) : null));
+            if (useUserStore.getState().token !== token) return;
+            if (!markedImage?.storageKey) {
+                message.error("参考图保存失败，请检查存储配置或浏览器剩余空间");
+                return;
+            }
+            if (!containerRef.current || !nodesRef.current.some((item) => item.id === node.id)) {
+                void deleteStoredImages([markedImage.storageKey], token).catch(() => undefined);
+                return;
+            }
+            historyCleanupKeysRef.current.set(markedImage.storageKey, markedImage.storageKey);
+            const markedReference = { id: `${node.id}-marked`, name: `image-${node.id}-marked.png`, type: "image/png", dataUrl: payload.markedDataUrl, storageKey: markedImage.storageKey };
             const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, [markedReference]);
             const childNode: CanvasNodeData = {
                 id: childId,
@@ -3033,9 +3048,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 position: { x: node.position.x + node.width + 96, y: node.position.y },
                 width: node.width,
                 height: node.height,
-                metadata: { prompt, status: NODE_STATUS_LOADING, startedAt: Date.now(), progress: 0, clientTaskId, imageTaskId: clientTaskId, ...generationMetadata },
+                metadata: { prompt, status: NODE_STATUS_LOADING, startedAt: Date.now(), progress: 0, clientTaskId, imageTaskId: clientTaskId, ...generationMetadata, maskEditReference: markedImage.storageKey },
             };
-            setMaskEditNodeId(null);
             const runningRequest = Symbol();
             runningRequestRef.current = runningRequest;
             setRunningNodeId(childId);
@@ -5848,8 +5862,9 @@ async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {
     if (!metadata.references?.length) return null;
     const references = await Promise.all(
         metadata.references.map(async (url, index) => {
-            const dataUrl = url.startsWith("image:") ? await resolveImageUrl(url, "") : url;
-            return dataUrl ? { id: `${index}`, name: `reference-${index}.png`, type: "image/png", dataUrl, storageKey: url.startsWith("image:") ? url : undefined } : null;
+            const isStorageKey = url.startsWith("image:") || url.startsWith("server:");
+            const dataUrl = isStorageKey ? await resolveImageUrl(url, "").catch(() => "") : url;
+            return dataUrl ? { id: `${index}`, name: `reference-${index}.png`, type: "image/png", dataUrl, storageKey: isStorageKey ? url : undefined } : null;
         }),
     );
     return references.every(Boolean) ? (references as ReferenceImage[]) : null;
@@ -6114,6 +6129,8 @@ function applyCanvasImageTaskUpdate(nodes: CanvasNodeData[], nodeId: string, tas
         const naturalWidth = mediaSize?.width || task.width || requestedSize?.width || fallbackSize.width || node.width;
         const naturalHeight = mediaSize?.height || task.height || requestedSize?.height || fallbackSize.height || node.height;
         const imageSize = isPanorama ? PANORAMA_NODE_SIZE : fitNodeSize(naturalWidth, naturalHeight, NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].width);
+        const maskRef = node.metadata?.maskEditReference;
+        const references = maskRef ? node.metadata?.references?.filter((key) => key !== maskRef) : node.metadata?.references;
         return {
             ...node,
             width: imageSize.width,
@@ -6131,6 +6148,7 @@ function applyCanvasImageTaskUpdate(nodes: CanvasNodeData[], nodeId: string, tas
                 progress: 100,
                 imageTaskResultId: task.id,
                 panoramaProjection: isPanorama ? ("equirectangular" as const) : undefined,
+                ...(maskRef ? { references: references?.length ? references : undefined, maskEditReference: undefined } : {}),
             },
         };
     });
